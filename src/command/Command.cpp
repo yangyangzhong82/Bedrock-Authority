@@ -343,6 +343,11 @@ void RegisterCommands() {
         out.success("已重载权限缓存和运行时配置，数据库连接设置在重启后生效。");
     });
 
+    RefreshSoftEnums();
+}
+
+void RefreshSoftEnums() {
+    auto& pm = PermissionManager::getInstance();
     refreshEnum<Group>(pm.getAllGroups());
     refreshEnum<Node>(pm.getAllPermissions());
 }

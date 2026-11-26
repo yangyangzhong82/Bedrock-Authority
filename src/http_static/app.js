@@ -1,681 +1,1280 @@
-document.addEventListener('DOMContentLoaded', () => {
-    const groupList = document.getElementById('groupList');
-    const newGroupNameInput = document.getElementById('newGroupName');
-    const newGroupDescriptionInput = document.getElementById('newGroupDescription');
-    const createGroupBtn = document.getElementById('createGroupBtn');
-    const toggleDebugBtn = document.getElementById('toggleDebugBtn');
-    const debugInfo = document.getElementById('debugInfo');
+(() => {
+    const TOKEN_KEY = "ba_web_token";
 
-    const groupDetailsSection = document.getElementById('groupDetails');
-    const detailGroupName = document.getElementById('detailGroupName');
-    const detailGroupId = document.getElementById('detailGroupId');
-    const detailGroupDescription = document.getElementById('detailGroupDescription');
-    const detailGroupPriority = document.getElementById('detailGroupPriority');
+    const VIEW_META = {
+        groups: {
+            title: "权限组管理",
+            desc: "按角色组织服务器权限，支持继承、优先级覆盖和临时成员授权。",
+        },
+        players: {
+            title: "玩家权限",
+            desc: "按玩家名或 UUID 查看与分配权限组，直观查看每位玩家的生效规则。",
+        },
+        permissions: {
+            title: "权限节点库",
+            desc: "集中浏览已注册的权限节点与默认值，并一键授予或拒绝给指定权限组。",
+        },
+        check: {
+            title: "权限检测",
+            desc: "模拟服务器实时判定，直接查看玩家是否拥有某项权限以及命中了哪条规则。",
+        },
+    };
 
-    const updateDescriptionInput = document.getElementById('updateDescriptionInput');
-    const updateDescriptionBtn = document.getElementById('updateDescriptionBtn');
-    const updatePriorityInput = document.getElementById('updatePriorityInput');
-    const updatePriorityBtn = document.getElementById('updatePriorityBtn');
+    const state = {
+        token: localStorage.getItem(TOKEN_KEY) || "",
+        authRequired: false,
+        view: "groups",
+        overview: null,
+        groups: [],
+        permissions: [],
+        permissionMap: new Map(),
+        players: [],
+        selectedGroupName: null,
+        selectedGroupDetail: null,
+        selectedGroupTab: "permissions",
+        ruleMode: "allow",
+        selectedPlayerUuid: null,
+        selectedPlayerDetail: null,
+        expiryTarget: null,
+    };
 
-    const addPermissionInput = document.getElementById('addPermissionInput');
-    const addPermissionBtn = document.getElementById('addPermissionBtn');
-    const removePermissionInput = document.getElementById('removePermissionInput');
-    const removePermissionBtn = document.getElementById('removePermissionBtn');
-    const directPermissionsList = document.getElementById('directPermissionsList');
-    const effectivePermissionsList = document.getElementById('effectivePermissionsList');
+    const $ = (id) => document.getElementById(id);
 
-    const addParentInput = document.getElementById('addParentInput');
-    const addParentBtn = document.getElementById('addParentBtn');
-    const removeParentInput = document.getElementById('removeParentInput');
-    const removeParentBtn = document.getElementById('removeParentBtn');
-    const parentGroupsList = document.getElementById('parentGroupsList');
-
-    const addPlayerInput = document.getElementById('addPlayerInput');
-    const addPlayerBtn = document.getElementById('addPlayerBtn');
-    const removePlayerInput = document.getElementById('removePlayerInput');
-    const removePlayerBtn = document.getElementById('removePlayerBtn');
-    const playersInGroupList = document.getElementById('playersInGroupList');
-
-    const deleteGroupBtn = document.getElementById('deleteGroupBtn');
-
-    let currentGroup = null; // 当前选中的组名
-    let currentPlayerUuid = null; // 当前选中的玩家UUID
-
-    const playerGroupExpirationTime = document.getElementById('playerGroupExpirationTime');
-    const setExpirationInput = document.getElementById('setExpirationInput');
-    const setExpirationBtn = document.getElementById('setExpirationBtn');
-    const clearExpirationBtn = document.getElementById('clearExpirationBtn');
-
-    // 辅助函数：显示消息
-    function showMessage(message, isError = false) {
-        alert(message); // 简单的 alert，实际应用中可以用更友好的提示
-        if (isError) {
-            console.error(message);
-            logDebug('错误: ' + message);
-        } else {
-            console.log(message);
-            logDebug('信息: ' + message);
-        }
+    function escapeHtml(value) {
+        return String(value ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
     }
 
-    // 调试日志函数
-    function logDebug(message) {
-        const timestamp = new Date().toLocaleTimeString();
-        const logEntry = `[${timestamp}] ${message}`;
-        debugInfo.innerHTML += logEntry + '\n';
-        debugInfo.scrollTop = debugInfo.scrollHeight;
+    function showToast(message, type = "info") {
+        const container = $("toastContainer");
+        const el = document.createElement("div");
+        el.className = `toast ${type}`;
+        el.textContent = message;
+        container.appendChild(el);
+        setTimeout(() => {
+            el.style.opacity = "0";
+            el.style.transition = "opacity 0.2s ease";
+            setTimeout(() => el.remove(), 220);
+        }, 3000);
     }
 
-    // 切换调试信息显示
-    toggleDebugBtn.addEventListener('click', () => {
-        debugInfo.classList.toggle('debug-show');
-        toggleDebugBtn.textContent = debugInfo.classList.contains('debug-show') 
-            ? '隐藏调试信息' 
-            : '显示调试信息';
-    });
+    function formatRemaining(seconds) {
+        if (seconds === null || seconds === undefined) return "永久";
+        if (seconds <= 0) return "即将过期";
+        const days = Math.floor(seconds / 86400);
+        const hours = Math.floor((seconds % 86400) / 3600);
+        const mins = Math.floor((seconds % 3600) / 60);
+        if (days > 0) return `剩余 ${days}天${hours > 0 ? hours + "小时" : ""}`;
+        if (hours > 0) return `剩余 ${hours}小时${mins > 0 ? mins + "分" : ""}`;
+        if (mins > 0) return `剩余 ${mins}分钟`;
+        return `剩余 ${seconds}秒`;
+    }
 
-    // 辅助函数：带超时的fetch
-    async function fetchWithTimeout(url, options = {}, timeout = 10000) {
-        logDebug(`请求URL: ${url} (超时: ${timeout}ms)`);
-        
-        const controller = new AbortController();
-        const id = setTimeout(() => controller.abort(), timeout);
-        
-        const defaultOptions = {
-            signal: controller.signal,
-            credentials: 'include', // 发送cookie
-            mode: 'cors', // 启用CORS
-            headers: {
-                'Accept': 'application/json',
-                'Content-Type': 'application/json'
-            }
-        };
-        
-        // 合并选项
-        const fetchOptions = { ...defaultOptions, ...options };
-        if (options.headers) {
-            fetchOptions.headers = { ...defaultOptions.headers, ...options.headers };
+    function formatTimestamp(ts) {
+        if (!ts) return "永不过期";
+        const d = new Date(ts * 1000);
+        return d.toLocaleString("zh-CN", { hour12: false });
+    }
+
+    function setServerOnline(online) {
+        const dot = $("serverStatusDot");
+        const text = $("serverStatusText");
+        dot.classList.toggle("offline", !online);
+        text.textContent = online ? "已连接服务器" : "连接已断开";
+    }
+
+    async function api(path, options = {}) {
+        const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+        if (state.token) {
+            headers["X-BA-Token"] = state.token;
         }
-        
-        logDebug(`请求选项: ${JSON.stringify(fetchOptions, (key, value) => 
-            key === 'signal' ? '[AbortSignal]' : value)}`);
-        
+        let resp;
         try {
-            const response = await fetch(url, fetchOptions);
-            clearTimeout(id);
-            
-            logDebug(`响应状态: ${response.status} ${response.statusText}`);
-            
-            // 尝试获取响应头
-            const headers = {};
-            response.headers.forEach((value, key) => {
-                headers[key] = value;
+            resp = await fetch(path, {
+                method: options.method || "GET",
+                headers,
+                body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
             });
-            logDebug(`响应头: ${JSON.stringify(headers)}`);
-            
-            return response;
-        } catch (error) {
-            clearTimeout(id);
-            if (error.name === 'AbortError') {
-                logDebug(`请求超时 (${timeout}ms)`);
-                throw new Error(`请求超时，请检查网络连接`);
-            }
-            logDebug(`请求错误: ${error.message}`);
-            throw error;
+        } catch (err) {
+            setServerOnline(false);
+            throw new Error("无法连接到服务器，请确认服务端正在运行");
         }
+
+        setServerOnline(true);
+        let data = {};
+        try {
+            data = await resp.json();
+        } catch {
+            data = {};
+        }
+
+        if (resp.status === 401 && path !== "/api/auth/status") {
+            openAuthOverlay("令牌无效或已过期，请重新输入");
+            throw new Error(data.error || "需要访问令牌");
+        }
+        if (!resp.ok) {
+            throw new Error(data.error || `请求失败 (${resp.status})`);
+        }
+        return data;
     }
 
-    // 添加调试信息: API端点
-    logDebug('页面加载完成');
-    logDebug(`当前API基本URL: ${window.location.origin}`);
-    logDebug(`当前页面URL: ${window.location.href}`);
+    function openModal(id) {
+        $(id).classList.remove("hidden");
+    }
 
-    // 获取并显示所有权限组
-    async function fetchGroups() {
+    function closeModal(id) {
+        $(id).classList.add("hidden");
+    }
+
+    function openAuthOverlay(errorMsg = "") {
+        const err = $("authErrorText");
+        if (errorMsg) {
+            err.textContent = errorMsg;
+            err.classList.remove("hidden");
+        } else {
+            err.classList.add("hidden");
+        }
+        openModal("authOverlay");
+        setTimeout(() => $("authTokenInput").focus(), 30);
+    }
+
+    function computeDurationSeconds(presetValue, customHoursValue) {
+        if (presetValue !== "custom") {
+            return Number(presetValue) || 0;
+        }
+        const hours = Number(customHoursValue);
+        if (!Number.isFinite(hours) || hours <= 0) {
+            throw new Error("请输入大于 0 的自定义小时数");
+        }
+        const seconds = Math.round(hours * 3600);
+        if (seconds < 1) {
+            throw new Error("临时时长至少需要 1 秒");
+        }
+        return seconds;
+    }
+
+    function bindDurationToggle(presetId, wrapId) {
+        const preset = $(presetId);
+        const wrap = $(wrapId);
+        const sync = () => wrap.classList.toggle("hidden", preset.value !== "custom");
+        preset.addEventListener("change", sync);
+        sync();
+    }
+
+    /* ---------------- 数据加载 ---------------- */
+
+    async function checkAuthAndBoot() {
         try {
-            logDebug('开始获取权限组列表...');
-            const url = '/api/groups';
-            
-            const response = await fetchWithTimeout(url);
-            
-            if (!response.ok) {
-                const errorText = await response.text();
-                console.error('获取权限组列表失败:', response.status, errorText);
-                logDebug(`获取权限组列表失败: ${response.status} - ${errorText || response.statusText}`);
-                showMessage(`获取权限组失败: HTTP ${response.status} - ${errorText || response.statusText}`, true);
+            const status = await api("/api/auth/status");
+            state.authRequired = !!status.authRequired;
+            $("logoutBtn").classList.toggle("hidden", !state.authRequired);
+            if (state.authRequired && !status.authorized) {
+                openAuthOverlay();
                 return;
             }
-            
-            const data = await response.json();
-            logDebug(`获取到的权限组数据: ${JSON.stringify(data)}`);
-            
-            groupList.innerHTML = '';
-            if (data.groups && data.groups.length > 0) {
-                data.groups.forEach(group => {
-                    const li = document.createElement('li');
-                    li.textContent = group;
-                    li.dataset.groupName = group;
-                    li.addEventListener('click', () => selectGroup(group));
-                    groupList.appendChild(li);
-                });
-                logDebug(`成功加载 ${data.groups.length} 个权限组`);
-            } else {
-                logDebug('没有找到任何权限组');
-                groupList.innerHTML = '<li>没有权限组。</li>';
-            }
-        } catch (error) {
-            console.error('获取权限组时出现异常:', error);
-            logDebug(`获取权限组时出现异常: ${error.message}`);
-            showMessage('获取权限组失败: ' + error.message, true);
+            closeModal("authOverlay");
+            await refreshAll();
+        } catch (err) {
+            showToast(err.message, "error");
         }
     }
 
-    // 选择组并显示详情
-    async function selectGroup(groupName) {
-        currentGroup = groupName;
-        groupDetailsSection.style.display = 'block';
-        detailGroupName.textContent = groupName;
-
+    async function refreshAll() {
         try {
-            const response = await fetchWithTimeout(`/api/groups/${groupName}`);
-            const data = await response.json();
-            if (response.ok) {
-                detailGroupId.textContent = data.id;
-                detailGroupDescription.textContent = data.description || '无';
-                detailGroupPriority.textContent = data.priority;
-                updateDescriptionInput.value = data.description || '';
-                updatePriorityInput.value = data.priority;
-                fetchGroupPermissions(groupName);
-                fetchParentGroups(groupName);
-                await fetchPlayersInGroup(groupName); // 确保玩家列表加载完毕
-                // 默认情况下，不选择任何玩家，过期时间显示为N/A
-                currentPlayerUuid = null;
-                playerGroupExpirationTime.textContent = 'N/A';
+            const [overview, permsData, playersData] = await Promise.all([
+                api("/api/overview"),
+                api("/api/permissions"),
+                api("/api/players"),
+            ]);
+
+            state.overview = overview;
+            state.groups = overview.groups || [];
+            state.permissions = permsData.permissions || [];
+            state.permissionMap = new Map(state.permissions.map((p) => [p.name.toLowerCase(), p]));
+            state.players = playersData.players || [];
+
+            renderSummary();
+            updateDatalists();
+            renderGroupList();
+            renderPlayerList();
+            renderPermissionCatalog();
+
+            // 同步当前选中的权限组详情
+            if (state.selectedGroupName && state.groups.some((g) => g.name === state.selectedGroupName)) {
+                await loadGroupDetail(state.selectedGroupName, false);
+            } else if (state.groups.length > 0) {
+                await loadGroupDetail(state.groups[0].name, false);
             } else {
-                showMessage(`获取组 ${groupName} 详情失败: ${data.error || response.statusText}`, true);
-                groupDetailsSection.style.display = 'none';
+                state.selectedGroupName = null;
+                state.selectedGroupDetail = null;
+                renderGroupDetail();
             }
-        } catch (error) {
-            showMessage(`获取组 ${groupName} 详情失败: ${error.message}`, true);
-            groupDetailsSection.style.display = 'none';
+
+            // 同步当前选中的玩家详情
+            if (state.selectedPlayerUuid) {
+                await loadPlayerDetail(state.selectedPlayerUuid, false);
+            }
+        } catch (err) {
+            showToast(err.message, "error");
         }
     }
 
-    // 获取组的权限
-    async function fetchGroupPermissions(groupName) {
-        try {
-            const directResponse = await fetchWithTimeout(`/api/groups/${groupName}/permissions/direct`);
-            const directData = await directResponse.json();
-            directPermissionsList.innerHTML = '';
-            if (directData.permissions && directData.permissions.length > 0) {
-                directData.permissions.forEach(perm => {
-                    const li = document.createElement('li');
-                    li.textContent = perm;
-                    directPermissionsList.appendChild(li);
-                });
-            } else {
-                directPermissionsList.innerHTML = '<li>无直接权限。</li>';
-            }
+    function renderSummary() {
+        const stats = state.overview?.stats || {};
+        $("navGroupCount").textContent = stats.groupCount ?? 0;
+        $("navPlayerCount").textContent = stats.knownPlayerCount ?? 0;
+        $("navPermCount").textContent = stats.permissionCount ?? 0;
+        $("statOnline").textContent = stats.onlinePlayerCount ?? 0;
+        $("statGroups").textContent = stats.groupCount ?? 0;
+        $("statPerms").textContent = stats.permissionCount ?? 0;
+        $("sidebarDbType").textContent = (state.overview?.dbType || "-").toUpperCase();
+        $("sidebarDefaultGroup").textContent = state.overview?.defaultGroup || "已禁用";
+    }
 
-            const effectiveResponse = await fetchWithTimeout(`/api/groups/${groupName}/permissions/effective`);
-            const effectiveData = await effectiveResponse.json();
-            effectivePermissionsList.innerHTML = '';
-            if (effectiveData.permissions && effectiveData.permissions.length > 0) {
-                effectiveData.permissions.forEach(perm => {
-                    const li = document.createElement('li');
-                    li.textContent = `${perm.pattern} (${perm.state ? '授予' : '拒绝'})`;
-                    effectivePermissionsList.appendChild(li);
-                });
-            } else {
-                effectivePermissionsList.innerHTML = '<li>无生效权限。</li>';
-            }
+    function updateDatalists() {
+        const nodeList = $("registeredNodeDatalist");
+        nodeList.innerHTML = state.permissions
+            .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.description || "")}</option>`)
+            .join("");
 
-        } catch (error) {
-            showMessage(`获取组 ${groupName} 权限失败: ${error.message}`, true);
+        const playerList = $("knownPlayerDatalist");
+        playerList.innerHTML = state.players
+            .map((p) => {
+                const label = p.name ? `${p.name} (${p.online ? "在线" : "离线"})` : p.uuid;
+                return `<option value="${escapeHtml(p.name || p.uuid)}">${escapeHtml(label)}</option>`;
+            })
+            .join("");
+
+        const prevTarget = $("permGroupTargetSelect").value;
+        const targetSelect = $("permGroupTargetSelect");
+        if (state.groups.length === 0) {
+            targetSelect.innerHTML = `<option value="">暂无权限组</option>`;
+        } else {
+            targetSelect.innerHTML = state.groups
+                .map((g) => `<option value="${escapeHtml(g.name)}">快捷授权目标：${escapeHtml(g.name)}</option>`)
+                .join("");
+            if (prevTarget && state.groups.some((g) => g.name === prevTarget)) {
+                targetSelect.value = prevTarget;
+            } else if (state.selectedGroupName && state.groups.some((g) => g.name === state.selectedGroupName)) {
+                targetSelect.value = state.selectedGroupName;
+            }
         }
     }
 
-    // 获取组的父组
-    async function fetchParentGroups(groupName) {
-        try {
-            const response = await fetchWithTimeout(`/api/groups/${groupName}/parents`);
-            const data = await response.json();
-            parentGroupsList.innerHTML = '';
-            if (data.parents && data.parents.length > 0) {
-                data.parents.forEach(parent => {
-                    const li = document.createElement('li');
-                    li.textContent = parent;
-                    parentGroupsList.appendChild(li);
-                });
-            } else {
-                parentGroupsList.innerHTML = '<li>无父组。</li>';
-            }
-        } catch (error) {
-            showMessage(`获取组 ${groupName} 父组失败: ${error.message}`, true);
-        }
+    /* ---------------- 视图切换 ---------------- */
+
+    function switchView(viewName) {
+        state.view = viewName;
+        document.querySelectorAll(".nav-item").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.view === viewName);
+        });
+        document.querySelectorAll(".view").forEach((sec) => {
+            sec.classList.toggle("active", sec.id === `view-${viewName}`);
+        });
+        const meta = VIEW_META[viewName] || VIEW_META.groups;
+        $("pageTitle").textContent = meta.title;
+        $("pageDesc").textContent = meta.desc;
     }
 
-    // 获取组中的玩家
-    async function fetchPlayersInGroup(groupName) {
-        try {
-            const response = await fetchWithTimeout(`/api/groups/${groupName}/players`);
-            const data = await response.json();
-            playersInGroupList.innerHTML = '';
-            if (data.players && data.players.length > 0) {
-                data.players.forEach(player => {
-                    const li = document.createElement('li');
-                    li.textContent = player;
-                    li.dataset.playerUuid = player; // 存储UUID
-                    li.addEventListener('click', () => selectPlayer(player));
-                    playersInGroupList.appendChild(li);
-                });
-            } else {
-                playersInGroupList.innerHTML = '<li>无玩家。</li>';
-            }
-        } catch (error) {
-            showMessage(`获取组 ${groupName} 玩家失败: ${error.message}`, true);
-        }
-    }
+    /* ---------------- 视图 1：权限组 ---------------- */
 
-    // 选择玩家并显示其在当前组的过期时间
-    async function selectPlayer(playerUuid) {
-        currentPlayerUuid = playerUuid;
-        logDebug(`选中玩家: ${playerUuid}`);
-        await fetchPlayerGroupExpirationTime(currentGroup, playerUuid);
-    }
+    function renderGroupList() {
+        const container = $("groupList");
+        const keyword = $("groupSearchInput").value.trim().toLowerCase();
+        const filtered = state.groups.filter((g) => {
+            if (!keyword) return true;
+            return (
+                g.name.toLowerCase().includes(keyword) ||
+                (g.description || "").toLowerCase().includes(keyword)
+            );
+        });
 
-    // 获取玩家在组中的过期时间
-    async function fetchPlayerGroupExpirationTime(groupName, playerUuid) {
-        if (!groupName || !playerUuid) {
-            playerGroupExpirationTime.textContent = 'N/A';
+        if (filtered.length === 0) {
+            container.innerHTML = `<div class="empty-inline">${
+                state.groups.length === 0 ? "还没有权限组，点击右上角创建一个吧。" : "没有匹配的权限组"
+            }</div>`;
             return;
         }
+
+        container.innerHTML = filtered
+            .map((g) => {
+                const selected = g.name === state.selectedGroupName ? "selected" : "";
+                const defaultBadge = g.isDefault ? `<span class="badge badge-default">默认组</span>` : "";
+                const parentText =
+                    g.directParents && g.directParents.length > 0
+                        ? `继承 ${g.directParents.join(", ")}`
+                        : "无继承";
+                return `
+                    <button type="button" class="list-card ${selected}" data-select-group="${escapeHtml(g.name)}">
+                        <div class="list-card-top">
+                            <span class="list-card-title">${escapeHtml(g.name)}</span>
+                            <span class="badge badge-priority">优先级 ${g.priority}</span>
+                        </div>
+                        <div class="list-card-desc">${escapeHtml(g.description || "暂无描述")}</div>
+                        <div class="list-card-meta">
+                            ${defaultBadge}
+                            <span>规则 ${g.directPermCount}</span>
+                            <span>·</span>
+                            <span>成员 ${g.memberCount}</span>
+                            <span>·</span>
+                            <span>${escapeHtml(parentText)}</span>
+                        </div>
+                    </button>
+                `;
+            })
+            .join("");
+    }
+
+    async function loadGroupDetail(groupName, showError = true) {
+        state.selectedGroupName = groupName;
+        renderGroupList();
         try {
-            logDebug(`获取玩家 ${playerUuid} 在组 ${groupName} 的过期时间...`);
-            const response = await fetchWithTimeout(`/api/players/${playerUuid}/groups/${groupName}/expiration`);
-            const data = await response.json();
-            if (response.ok) {
-                const expirationTime = data.expirationTime;
-                if (expirationTime === -1) {
-                    playerGroupExpirationTime.textContent = '永不过期或不在组中';
-                } else {
-                    const now = Math.floor(Date.now() / 1000); // 当前Unix时间戳（秒）
-                    if (expirationTime <= now) {
-                        playerGroupExpirationTime.textContent = `已过期 (${new Date(expirationTime * 1000).toLocaleString()})`;
-                    } else {
-                        const remainingSeconds = expirationTime - now;
-                        const days = Math.floor(remainingSeconds / (3600 * 24));
-                        const hours = Math.floor((remainingSeconds % (3600 * 24)) / 3600);
-                        const minutes = Math.floor((remainingSeconds % 3600) / 60);
-                        const seconds = remainingSeconds % 60;
-                        playerGroupExpirationTime.textContent = `剩余 ${days}天 ${hours}小时 ${minutes}分钟 ${seconds}秒 (${new Date(expirationTime * 1000).toLocaleString()})`;
-                    }
+            state.selectedGroupDetail = await api(`/api/groups/${encodeURIComponent(groupName)}`);
+            renderGroupDetail();
+        } catch (err) {
+            if (showError) showToast(err.message, "error");
+        }
+    }
+
+    function renderGroupDetail() {
+        const detail = state.selectedGroupDetail;
+        const empty = $("groupEmptyState");
+        const content = $("groupDetailContent");
+        if (!detail) {
+            empty.classList.remove("hidden");
+            content.classList.add("hidden");
+            return;
+        }
+        empty.classList.add("hidden");
+        content.classList.remove("hidden");
+
+        $("detailGroupName").textContent = detail.name;
+        $("detailGroupDesc").textContent = detail.description || "暂无描述（可在“基础设置”中补充）";
+        $("detailGroupPriorityBadge").textContent = `优先级 ${detail.priority}`;
+        $("detailGroupDefaultBadge").classList.toggle("hidden", !detail.isDefault);
+        $("toggleDefaultGroupBtn").textContent = detail.isDefault ? "取消默认组" : "设为默认组";
+
+        $("editGroupDesc").value = detail.description || "";
+        $("editGroupPriority").value = detail.priority ?? 0;
+
+        renderGroupRules(detail);
+        renderGroupMembers(detail);
+        renderGroupInheritance(detail);
+    }
+
+    function renderGroupRules(detail) {
+        const direct = detail.directPermissions || [];
+        const effective = detail.effectivePermissions || [];
+        const filter = $("groupRuleFilter").value.trim().toLowerCase();
+
+        $("directRuleCount").textContent = direct.length;
+        $("effectiveRuleCount").textContent = effective.length;
+
+        const filteredDirect = direct.filter((r) => !filter || r.toLowerCase().includes(filter));
+        const directEl = $("directRulesList");
+
+        if (filteredDirect.length === 0) {
+            directEl.innerHTML = `<div class="empty-inline">${
+                direct.length === 0 ? "本组尚未配置直接规则，可在上方输入权限节点添加。" : "没有符合筛选条件的规则"
+            }</div>`;
+        } else {
+            directEl.innerHTML = filteredDirect
+                .map((rule) => {
+                    const isDeny = rule.startsWith("-");
+                    const base = isDeny ? rule.slice(1) : rule;
+                    const meta = state.permissionMap.get(base.toLowerCase());
+                    return `
+                        <div class="rule-row ${isDeny ? "is-deny" : "is-allow"}">
+                            <div class="rule-left">
+                                <span class="rule-state-tag ${isDeny ? "deny" : "allow"}">${isDeny ? "拒绝" : "允许"}</span>
+                                <span class="rule-code">${escapeHtml(base)}</span>
+                                ${meta?.description ? `<span class="rule-desc">${escapeHtml(meta.description)}</span>` : ""}
+                            </div>
+                            <button type="button" class="btn btn-danger-ghost btn-xs" data-remove-rule="${escapeHtml(rule)}">移除</button>
+                        </div>
+                    `;
+                })
+                .join("");
+        }
+
+        const effectiveEl = $("effectiveRulesList");
+        if (effective.length === 0) {
+            effectiveEl.innerHTML = `<div class="empty-inline">当前没有生效规则（含继承）</div>`;
+        } else {
+            effectiveEl.innerHTML = effective
+                .map(
+                    (r) => `
+                        <span class="rule-chip ${r.state ? "allow" : "deny"}" title="${r.state ? "允许" : "拒绝"}">
+                            <span>${r.state ? "✓" : "✕"}</span>
+                            <span>${escapeHtml(r.pattern)}</span>
+                        </span>
+                    `
+                )
+                .join("");
+        }
+    }
+
+    function renderGroupMembers(detail) {
+        const members = detail.members || [];
+        const container = $("groupMembersList");
+        if (members.length === 0) {
+            container.innerHTML = `<div class="empty-inline">该权限组目前没有显式成员${
+                detail.isDefault ? "（未入组玩家仍会自动套用此默认组）" : ""
+            }。</div>`;
+            return;
+        }
+
+        container.innerHTML = members
+            .map((m) => {
+                const displayName = m.name || "未知玩家";
+                const statusBadge = m.online
+                    ? `<span class="badge badge-online">在线</span>`
+                    : `<span class="badge badge-offline">离线</span>`;
+                const expiryBadge = m.expirationTime
+                    ? `<span class="badge badge-temp" title="到期时间：${escapeHtml(formatTimestamp(m.expirationTime))}">${escapeHtml(
+                          formatRemaining(m.remainingSeconds)
+                      )}</span>`
+                    : `<span class="badge badge-perm">永久成员</span>`;
+                return `
+                    <div class="member-row">
+                        <div class="member-info">
+                            <div class="member-name-row">
+                                <span class="member-name">${escapeHtml(displayName)}</span>
+                                ${statusBadge}
+                                ${expiryBadge}
+                            </div>
+                            <div class="member-sub">${escapeHtml(m.uuid)}</div>
+                        </div>
+                        <div class="member-actions">
+                            <button type="button" class="btn btn-subtle btn-xs" data-jump-player="${escapeHtml(m.uuid)}">查看玩家</button>
+                            <button type="button" class="btn btn-subtle btn-xs" data-edit-expiry-uuid="${escapeHtml(m.uuid)}" data-edit-expiry-name="${escapeHtml(displayName)}" data-edit-expiry-group="${escapeHtml(detail.name)}">改有效期</button>
+                            <button type="button" class="btn btn-danger-ghost btn-xs" data-kick-member="${escapeHtml(m.uuid)}">移出</button>
+                        </div>
+                    </div>
+                `;
+            })
+            .join("");
+    }
+
+    function renderGroupInheritance(detail) {
+        const directParents = detail.directParents || [];
+        const ancestors = detail.ancestors || [];
+
+        const candidates = state.groups.filter(
+            (g) => g.name !== detail.name && !directParents.includes(g.name)
+        );
+        const select = $("addParentSelect");
+        if (candidates.length === 0) {
+            select.innerHTML = `<option value="">没有可添加的父权限组</option>`;
+            $("addParentBtn").disabled = true;
+        } else {
+            select.innerHTML = candidates
+                .map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} (优先级 ${g.priority})</option>`)
+                .join("");
+            $("addParentBtn").disabled = false;
+        }
+
+        const directEl = $("directParentsList");
+        if (directParents.length === 0) {
+            directEl.innerHTML = `<div class="empty-inline">暂未继承任何父权限组</div>`;
+        } else {
+            directEl.innerHTML = directParents
+                .map(
+                    (p) => `
+                        <span class="group-pill">
+                            <span>${escapeHtml(p)}</span>
+                            <button type="button" title="移除继承" data-remove-parent="${escapeHtml(p)}">&times;</button>
+                        </span>
+                    `
+                )
+                .join("");
+        }
+
+        const ancEl = $("allAncestorsList");
+        if (ancestors.length === 0) {
+            ancEl.innerHTML = `<div class="empty-inline">无祖先权限组</div>`;
+        } else {
+            ancEl.innerHTML = ancestors
+                .map((a) => `<span class="badge badge-priority">${escapeHtml(a)}</span>`)
+                .join("");
+        }
+    }
+
+    /* ---------------- 视图 2：玩家权限 ---------------- */
+
+    function renderPlayerList() {
+        const container = $("playerList");
+        const keyword = $("playerSearchInput").value.trim().toLowerCase();
+        const onlineOnly = $("onlineOnlyToggle").checked;
+
+        const filtered = state.players.filter((p) => {
+            if (onlineOnly && !p.online) return false;
+            if (!keyword) return true;
+            return (
+                (p.name || "").toLowerCase().includes(keyword) ||
+                p.uuid.toLowerCase().includes(keyword)
+            );
+        });
+
+        if (filtered.length === 0) {
+            container.innerHTML = `<div class="empty-inline">没有匹配的玩家；你也可以直接在上方输入完整 UUID 后按回车查询。</div>`;
+            return;
+        }
+
+        container.innerHTML = filtered
+            .map((p) => {
+                const selected = p.uuid === state.selectedPlayerUuid ? "selected" : "";
+                const name = p.name || "未知玩家";
+                const status = p.online
+                    ? `<span class="badge badge-online">在线</span>`
+                    : `<span class="badge badge-offline">离线</span>`;
+                const groupBadges =
+                    (p.groups || []).length > 0
+                        ? p.groups
+                              .map(
+                                  (g) =>
+                                      `<span class="badge ${g.isExplicit ? "badge-priority" : "badge-default"}">${escapeHtml(
+                                          g.name
+                                      )}${g.isExplicit ? "" : " (默认)"}</span>`
+                              )
+                              .join("")
+                        : `<span class="muted-note">无权限组</span>`;
+
+                return `
+                    <button type="button" class="list-card ${selected}" data-select-player="${escapeHtml(p.uuid)}">
+                        <div class="list-card-top">
+                            <span class="list-card-title">${escapeHtml(name)}</span>
+                            ${status}
+                        </div>
+                        <div class="list-card-desc">${escapeHtml(p.uuid)}</div>
+                        <div class="list-card-meta">${groupBadges}</div>
+                    </button>
+                `;
+            })
+            .join("");
+    }
+
+    async function loadPlayerDetail(identifier, showError = true) {
+        try {
+            const detail = await api(`/api/players/${encodeURIComponent(identifier)}`);
+            state.selectedPlayerUuid = detail.uuid;
+            state.selectedPlayerDetail = detail;
+            renderPlayerList();
+            renderPlayerDetail();
+        } catch (err) {
+            if (showError) showToast(err.message, "error");
+        }
+    }
+
+    function renderPlayerDetail() {
+        const detail = state.selectedPlayerDetail;
+        const empty = $("playerEmptyState");
+        const content = $("playerDetailContent");
+        if (!detail) {
+            empty.classList.remove("hidden");
+            content.classList.add("hidden");
+            return;
+        }
+
+        empty.classList.add("hidden");
+        content.classList.remove("hidden");
+
+        const displayName = detail.name || "未知玩家";
+        $("playerAvatar").textContent = displayName.slice(0, 1).toUpperCase();
+        $("detailPlayerName").textContent = displayName;
+        $("detailPlayerUuid").textContent = detail.uuid;
+
+        const statusBadge = $("detailPlayerStatus");
+        statusBadge.textContent = detail.online ? "在线" : "离线";
+        statusBadge.className = `badge ${detail.online ? "badge-online" : "badge-offline"}`;
+
+        const select = $("assignGroupSelect");
+        if (state.groups.length === 0) {
+            select.innerHTML = `<option value="">请先创建权限组</option>`;
+            $("assignGroupBtn").disabled = true;
+        } else {
+            select.innerHTML = state.groups
+                .map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} (优先级 ${g.priority})</option>`)
+                .join("");
+            $("assignGroupBtn").disabled = false;
+        }
+
+        $("playerDefaultNotice").classList.toggle("hidden", !detail.usingDefaultOnly);
+
+        const groupsList = $("playerGroupsList");
+        const groups = detail.groups || [];
+        if (groups.length === 0) {
+            groupsList.innerHTML = `<div class="empty-inline">该玩家当前不属于任何权限组。</div>`;
+        } else {
+            groupsList.innerHTML = groups
+                .map((g) => {
+                    const roleBadge = g.isExplicit
+                        ? g.expirationTime
+                            ? `<span class="badge badge-temp" title="到期时间：${escapeHtml(formatTimestamp(g.expirationTime))}">${escapeHtml(
+                                  formatRemaining(g.remainingSeconds)
+                              )}</span>`
+                            : `<span class="badge badge-perm">永久成员</span>`
+                        : `<span class="badge badge-default">自动套用默认组</span>`;
+
+                    const actionBtns = g.isExplicit
+                        ? `
+                            <button type="button" class="btn btn-subtle btn-xs" data-edit-expiry-uuid="${escapeHtml(detail.uuid)}" data-edit-expiry-name="${escapeHtml(displayName)}" data-edit-expiry-group="${escapeHtml(g.name)}">改有效期</button>
+                            <button type="button" class="btn btn-danger-ghost btn-xs" data-remove-player-group="${escapeHtml(g.name)}">移出组</button>
+                          `
+                        : `<button type="button" class="btn btn-subtle btn-xs" data-jump-group="${escapeHtml(g.name)}">查看默认组</button>`;
+
+                    return `
+                        <div class="member-row">
+                            <div class="member-info">
+                                <div class="member-name-row">
+                                    <span class="member-name">${escapeHtml(g.name)}</span>
+                                    <span class="badge badge-priority">优先级 ${g.priority}</span>
+                                    ${roleBadge}
+                                </div>
+                                <div class="member-sub">${escapeHtml(g.description || "暂无描述")}</div>
+                            </div>
+                            <div class="member-actions">${actionBtns}</div>
+                        </div>
+                    `;
+                })
+                .join("");
+        }
+
+        renderPlayerEffectivePerms(detail);
+    }
+
+    function renderPlayerEffectivePerms(detail) {
+        const all = detail.effectivePermissions || [];
+        const filter = $("playerPermFilter").value.trim().toLowerCase();
+        const filtered = all.filter((r) => !filter || r.pattern.toLowerCase().includes(filter));
+        $("playerEffectivePermCount").textContent = all.length;
+
+        const container = $("playerEffectivePermsList");
+        if (filtered.length === 0) {
+            container.innerHTML = `<div class="empty-inline">${
+                all.length === 0 ? "该玩家当前没有生效的组权限规则" : "没有匹配的权限规则"
+            }</div>`;
+            return;
+        }
+
+        container.innerHTML = filtered
+            .map(
+                (r) => `
+                    <span class="rule-chip ${r.state ? "allow" : "deny"}">
+                        <span>${r.state ? "✓" : "✕"}</span>
+                        <span>${escapeHtml(r.pattern)}</span>
+                    </span>
+                `
+            )
+            .join("");
+    }
+
+    /* ---------------- 视图 3：权限节点库 ---------------- */
+
+    function renderPermissionCatalog() {
+        const container = $("permCatalogContainer");
+        const keyword = $("permCatalogSearch").value.trim().toLowerCase();
+        const filtered = state.permissions.filter((p) => {
+            if (!keyword) return true;
+            return (
+                p.name.toLowerCase().includes(keyword) ||
+                (p.description || "").toLowerCase().includes(keyword)
+            );
+        });
+
+        if (filtered.length === 0) {
+            container.innerHTML = `<div class="empty-inline">${
+                state.permissions.length === 0 ? "暂无已注册权限节点，点击右上角注册第一个节点。" : "没有匹配的权限节点"
+            }</div>`;
+            return;
+        }
+
+        const buckets = new Map();
+        for (const p of filtered) {
+            const ns = p.name.includes(".") ? p.name.split(".")[0] : "通用";
+            if (!buckets.has(ns)) buckets.set(ns, []);
+            buckets.get(ns).push(p);
+        }
+
+        const hasTargetGroup = state.groups.length > 0;
+        container.innerHTML = Array.from(buckets.entries())
+            .map(
+                ([ns, items]) => `
+                    <div class="namespace-card">
+                        <div class="namespace-head">
+                            <span>${escapeHtml(ns)}</span>
+                            <span class="count-pill">${items.length}</span>
+                        </div>
+                        <div class="catalog-table">
+                            ${items
+                                .map(
+                                    (p) => `
+                                        <div class="catalog-row">
+                                            <div class="catalog-main">
+                                                <div class="catalog-node">${escapeHtml(p.name)}</div>
+                                                <div class="catalog-desc">${escapeHtml(p.description || "无说明")}</div>
+                                            </div>
+                                            <div class="catalog-actions">
+                                                <span class="badge ${p.defaultValue ? "badge-online" : "badge-offline"}">
+                                                    默认：${p.defaultValue ? "允许" : "拒绝"}
+                                                </span>
+                                                ${
+                                                    hasTargetGroup
+                                                        ? `
+                                                            <button type="button" class="btn btn-allow-soft btn-xs" data-quick-rule="${escapeHtml(p.name)}">授予目标组</button>
+                                                            <button type="button" class="btn btn-deny-soft btn-xs" data-quick-rule="-${escapeHtml(p.name)}">拒绝目标组</button>
+                                                          `
+                                                        : ""
+                                                }
+                                            </div>
+                                        </div>
+                                    `
+                                )
+                                .join("")}
+                        </div>
+                    </div>
+                `
+            )
+            .join("");
+    }
+
+    /* ---------------- 视图 4：权限检测 ---------------- */
+
+    function renderCheckResult(res) {
+        const card = $("checkResultCard");
+        card.classList.remove("hidden", "allowed", "denied");
+        card.classList.add(res.allowed ? "allowed" : "denied");
+
+        const playerName = res.player?.name || res.player?.uuid || "-";
+        const groupsText =
+            (res.player?.groups || []).length > 0
+                ? res.player.groups.map((g) => `${g.name} (优先级 ${g.priority})`).join("，")
+                : "无所属组";
+
+        card.innerHTML = `
+            <div class="check-verdict">
+                <span>${res.allowed ? "✓ 允许访问" : "✕ 拒绝访问"}</span>
+                <code>${escapeHtml(res.node)}</code>
+            </div>
+            <div class="check-detail-grid">
+                <div><strong>目标玩家：</strong>${escapeHtml(playerName)}</div>
+                <div><strong>所属权限组：</strong>${escapeHtml(groupsText)}</div>
+                <div><strong>判定依据：</strong>${escapeHtml(res.explanation || "-")}</div>
+            </div>
+        `;
+    }
+
+    /* ---------------- 事件绑定 ---------------- */
+
+    function bindEvents() {
+        // 侧边导航
+        document.querySelectorAll(".nav-item").forEach((btn) => {
+            btn.addEventListener("click", () => switchView(btn.dataset.view));
+        });
+
+        // 顶部刷新与配置重载
+        $("refreshAllBtn").addEventListener("click", () => refreshAll().then(() => showToast("数据已刷新")));
+        $("reloadServerBtn").addEventListener("click", async () => {
+            try {
+                const res = await api("/api/settings/reload", { method: "POST" });
+                showToast(res.message || "已重载", "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+        $("logoutBtn").addEventListener("click", () => {
+            state.token = "";
+            localStorage.removeItem(TOKEN_KEY);
+            openAuthOverlay();
+        });
+
+        // 令牌验证
+        $("authForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const token = $("authTokenInput").value.trim();
+            if (!token) return;
+            state.token = token;
+            try {
+                const status = await api("/api/auth/status");
+                if (!status.authorized) {
+                    state.token = "";
+                    openAuthOverlay("令牌不正确，请检查 config.json 中的 http_server_token");
+                    return;
                 }
-                setExpirationInput.value = ''; // 清空输入框
-                logDebug(`玩家 ${playerUuid} 在组 ${groupName} 的过期时间: ${expirationTime}`);
-            } else {
-                playerGroupExpirationTime.textContent = '获取失败';
-                logDebug(`获取玩家 ${playerUuid} 在组 ${groupName} 的过期时间失败: ${data.error || response.statusText}`);
-                showMessage(`获取玩家过期时间失败: ${data.error || response.statusText}`, true);
+                localStorage.setItem(TOKEN_KEY, token);
+                $("authTokenInput").value = "";
+                closeModal("authOverlay");
+                showToast("验证成功", "success");
+                await refreshAll();
+            } catch (err) {
+                state.token = "";
+                openAuthOverlay(err.message);
             }
-        } catch (error) {
-            playerGroupExpirationTime.textContent = '获取失败';
-            logDebug(`获取玩家过期时间异常: ${error.message}`);
-            showMessage('获取玩家过期时间失败: ' + error.message, true);
-        }
+        });
+
+        // 弹窗关闭
+        document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+            btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+        });
+
+        // 权限组搜索与选择
+        $("groupSearchInput").addEventListener("input", renderGroupList);
+        $("groupList").addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-select-group]");
+            if (btn) loadGroupDetail(btn.dataset.selectGroup);
+        });
+
+        // 权限组子页签
+        document.querySelectorAll("[data-group-tab]").forEach((tab) => {
+            tab.addEventListener("click", () => {
+                state.selectedGroupTab = tab.dataset.groupTab;
+                document.querySelectorAll("[data-group-tab]").forEach((t) => {
+                    t.classList.toggle("active", t.dataset.groupTab === state.selectedGroupTab);
+                });
+                document.querySelectorAll("[data-group-panel]").forEach((p) => {
+                    p.classList.toggle("active", p.dataset.groupPanel === state.selectedGroupTab);
+                });
+            });
+        });
+
+        // 创建权限组弹窗
+        $("openCreateGroupBtn").addEventListener("click", () => {
+            $("createGroupForm").reset();
+            $("newGroupPriority").value = 0;
+            const parentSel = $("newGroupParent");
+            parentSel.innerHTML =
+                `<option value="">不继承任何组</option>` +
+                state.groups
+                    .map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)}</option>`)
+                    .join("");
+            if (state.overview?.defaultGroup) {
+                parentSel.value = state.overview.defaultGroup;
+            }
+            openModal("createGroupModal");
+            setTimeout(() => $("newGroupName").focus(), 30);
+        });
+
+        $("createGroupForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const name = $("newGroupName").value.trim();
+            const description = $("newGroupDesc").value.trim();
+            const priority = Number($("newGroupPriority").value) || 0;
+            const parent = $("newGroupParent").value;
+            try {
+                await api("/api/groups", {
+                    method: "POST",
+                    body: { name, description, priority, parents: parent ? [parent] : [] },
+                });
+                closeModal("createGroupModal");
+                state.selectedGroupName = name;
+                showToast(`权限组 "${name}" 已创建`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 设为 / 取消默认组
+        $("toggleDefaultGroupBtn").addEventListener("click", async () => {
+            const detail = state.selectedGroupDetail;
+            if (!detail) return;
+            const nextDefault = detail.isDefault ? "" : detail.name;
+            try {
+                const res = await api("/api/settings/default-group", {
+                    method: "PUT",
+                    body: { groupName: nextDefault },
+                });
+                showToast(res.message, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 删除权限组
+        $("deleteGroupBtn").addEventListener("click", async () => {
+            const detail = state.selectedGroupDetail;
+            if (!detail) return;
+            if (!confirm(`确定删除权限组 "${detail.name}" 吗？该组的所有直接规则、继承关系和成员绑定都将被移除。`)) {
+                return;
+            }
+            try {
+                await api(`/api/groups/${encodeURIComponent(detail.name)}`, { method: "DELETE" });
+                showToast(`已删除权限组 "${detail.name}"`, "success");
+                state.selectedGroupName = null;
+                state.selectedGroupDetail = null;
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 规则类型切换（允许 / 拒绝）
+        $("ruleModeSwitch").addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-mode]");
+            if (!btn) return;
+            state.ruleMode = btn.dataset.mode;
+            $("ruleModeSwitch").querySelectorAll("[data-mode]").forEach((b) => {
+                b.classList.toggle("active", b.dataset.mode === state.ruleMode);
+            });
+        });
+
+        // 添加规则
+        const submitRule = async () => {
+            const detail = state.selectedGroupDetail;
+            if (!detail) return;
+            let raw = $("newRuleInput").value.trim();
+            if (!raw) return;
+            let rule = raw;
+            if (state.ruleMode === "deny" && !rule.startsWith("-")) {
+                rule = "-" + rule;
+            }
+            try {
+                await api(`/api/groups/${encodeURIComponent(detail.name)}/permissions`, {
+                    method: "POST",
+                    body: { rule },
+                });
+                $("newRuleInput").value = "";
+                showToast(`已添加规则 ${rule}`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        };
+        $("addRuleBtn").addEventListener("click", submitRule);
+        $("newRuleInput").addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                submitRule();
+            }
+        });
+        $("groupRuleFilter").addEventListener("input", () => {
+            if (state.selectedGroupDetail) renderGroupRules(state.selectedGroupDetail);
+        });
+
+        // 移除规则
+        $("directRulesList").addEventListener("click", async (e) => {
+            const btn = e.target.closest("[data-remove-rule]");
+            if (!btn || !state.selectedGroupDetail) return;
+            const rule = btn.dataset.removeRule;
+            try {
+                await api(`/api/groups/${encodeURIComponent(state.selectedGroupDetail.name)}/permissions/remove`, {
+                    method: "POST",
+                    body: { rule },
+                });
+                showToast(`已移除规则 ${rule}`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 组成员添加与操作
+        bindDurationToggle("addMemberDurationPreset", "addMemberCustomHoursWrap");
+        $("addMemberBtn").addEventListener("click", async () => {
+            if (!state.selectedGroupDetail) return;
+            const playerInput = $("addMemberInput").value.trim();
+            if (!playerInput) {
+                showToast("请输入玩家名或 UUID", "error");
+                return;
+            }
+            try {
+                const durationSeconds = computeDurationSeconds(
+                    $("addMemberDurationPreset").value,
+                    $("addMemberCustomHours").value
+                );
+                await api(`/api/players/${encodeURIComponent(playerInput)}/groups`, {
+                    method: "POST",
+                    body: { groupName: state.selectedGroupDetail.name, durationSeconds },
+                });
+                $("addMemberInput").value = "";
+                showToast("已将玩家加入权限组", "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        $("groupMembersList").addEventListener("click", async (e) => {
+            const jump = e.target.closest("[data-jump-player]");
+            if (jump) {
+                switchView("players");
+                await loadPlayerDetail(jump.dataset.jumpPlayer);
+                return;
+            }
+            const editExp = e.target.closest("[data-edit-expiry-uuid]");
+            if (editExp) {
+                openExpiryModal(
+                    editExp.dataset.editExpiryUuid,
+                    editExp.dataset.editExpiryName,
+                    editExp.dataset.editExpiryGroup
+                );
+                return;
+            }
+            const kick = e.target.closest("[data-kick-member]");
+            if (kick && state.selectedGroupDetail) {
+                const uuid = kick.dataset.kickMember;
+                try {
+                    await api(
+                        `/api/players/${encodeURIComponent(uuid)}/groups/${encodeURIComponent(
+                            state.selectedGroupDetail.name
+                        )}`,
+                        { method: "DELETE" }
+                    );
+                    showToast("已移出该成员", "success");
+                    await refreshAll();
+                } catch (err) {
+                    showToast(err.message, "error");
+                }
+            }
+        });
+
+        // 组继承添加与移除
+        $("addParentBtn").addEventListener("click", async () => {
+            if (!state.selectedGroupDetail) return;
+            const parent = $("addParentSelect").value;
+            if (!parent) return;
+            try {
+                await api(`/api/groups/${encodeURIComponent(state.selectedGroupDetail.name)}/parents`, {
+                    method: "POST",
+                    body: { parent },
+                });
+                showToast(`已添加父组继承：${parent}`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        $("directParentsList").addEventListener("click", async (e) => {
+            const btn = e.target.closest("[data-remove-parent]");
+            if (!btn || !state.selectedGroupDetail) return;
+            const parent = btn.dataset.removeParent;
+            try {
+                await api(
+                    `/api/groups/${encodeURIComponent(state.selectedGroupDetail.name)}/parents/${encodeURIComponent(parent)}`,
+                    { method: "DELETE" }
+                );
+                showToast(`已移除对 "${parent}" 的继承`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 权限组基础设置保存
+        $("groupSettingsForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            if (!state.selectedGroupDetail) return;
+            const description = $("editGroupDesc").value.trim();
+            const priority = Number($("editGroupPriority").value);
+            if (!Number.isInteger(priority)) {
+                showToast("优先级必须是整数", "error");
+                return;
+            }
+            try {
+                await api(`/api/groups/${encodeURIComponent(state.selectedGroupDetail.name)}`, {
+                    method: "PUT",
+                    body: { description, priority },
+                });
+                showToast("权限组设置已保存", "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 玩家搜索、过滤与选择
+        $("playerSearchInput").addEventListener("input", renderPlayerList);
+        $("playerSearchInput").addEventListener("keydown", async (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                const val = $("playerSearchInput").value.trim();
+                if (val) await loadPlayerDetail(val);
+            }
+        });
+        $("onlineOnlyToggle").addEventListener("change", renderPlayerList);
+        $("playerList").addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-select-player]");
+            if (btn) loadPlayerDetail(btn.dataset.selectPlayer);
+        });
+
+        $("copyPlayerUuidBtn").addEventListener("click", async () => {
+            if (!state.selectedPlayerDetail) return;
+            try {
+                await navigator.clipboard.writeText(state.selectedPlayerDetail.uuid);
+                showToast("已复制 UUID", "success");
+            } catch {
+                showToast("复制失败，请手动选择复制", "error");
+            }
+        });
+
+        $("quickCheckPlayerBtn").addEventListener("click", () => {
+            if (!state.selectedPlayerDetail) return;
+            $("checkPlayerInput").value = state.selectedPlayerDetail.name || state.selectedPlayerDetail.uuid;
+            switchView("check");
+            setTimeout(() => $("checkNodeInput").focus(), 30);
+        });
+
+        // 玩家详情：分配组与移出组
+        bindDurationToggle("assignDurationPreset", "assignCustomHoursWrap");
+        $("assignGroupBtn").addEventListener("click", async () => {
+            if (!state.selectedPlayerDetail) return;
+            const groupName = $("assignGroupSelect").value;
+            if (!groupName) return;
+            try {
+                const durationSeconds = computeDurationSeconds(
+                    $("assignDurationPreset").value,
+                    $("assignCustomHours").value
+                );
+                await api(`/api/players/${encodeURIComponent(state.selectedPlayerDetail.uuid)}/groups`, {
+                    method: "POST",
+                    body: { groupName, durationSeconds },
+                });
+                showToast(`已将玩家加入 "${groupName}"`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        $("playerGroupsList").addEventListener("click", async (e) => {
+            const editExp = e.target.closest("[data-edit-expiry-uuid]");
+            if (editExp) {
+                openExpiryModal(
+                    editExp.dataset.editExpiryUuid,
+                    editExp.dataset.editExpiryName,
+                    editExp.dataset.editExpiryGroup
+                );
+                return;
+            }
+            const jumpGroup = e.target.closest("[data-jump-group]");
+            if (jumpGroup) {
+                switchView("groups");
+                await loadGroupDetail(jumpGroup.dataset.jumpGroup);
+                return;
+            }
+            const removeBtn = e.target.closest("[data-remove-player-group]");
+            if (removeBtn && state.selectedPlayerDetail) {
+                const groupName = removeBtn.dataset.removePlayerGroup;
+                try {
+                    await api(
+                        `/api/players/${encodeURIComponent(state.selectedPlayerDetail.uuid)}/groups/${encodeURIComponent(
+                            groupName
+                        )}`,
+                        { method: "DELETE" }
+                    );
+                    showToast(`已从 "${groupName}" 移出`, "success");
+                    await refreshAll();
+                } catch (err) {
+                    showToast(err.message, "error");
+                }
+            }
+        });
+
+        $("playerPermFilter").addEventListener("input", () => {
+            if (state.selectedPlayerDetail) renderPlayerEffectivePerms(state.selectedPlayerDetail);
+        });
+
+        // 修改有效期弹窗
+        bindDurationToggle("expiryPresetSelect", "expiryCustomHoursWrap");
+        $("expiryForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            if (!state.expiryTarget) return;
+            try {
+                const durationSeconds = computeDurationSeconds(
+                    $("expiryPresetSelect").value,
+                    $("expiryCustomHours").value
+                );
+                const { uuid, groupName } = state.expiryTarget;
+                const res = await api(
+                    `/api/players/${encodeURIComponent(uuid)}/groups/${encodeURIComponent(groupName)}/expiry`,
+                    { method: "PUT", body: { durationSeconds } }
+                );
+                closeModal("expiryModal");
+                showToast(res.message || "有效期已更新", "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 权限节点库搜索、注册与快捷授权
+        $("permCatalogSearch").addEventListener("input", renderPermissionCatalog);
+        $("openRegisterPermBtn").addEventListener("click", () => {
+            $("registerPermForm").reset();
+            openModal("registerPermModal");
+            setTimeout(() => $("regPermName").focus(), 30);
+        });
+        $("registerPermForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const name = $("regPermName").value.trim();
+            const description = $("regPermDesc").value.trim();
+            const defaultValue = $("regPermDefault").checked;
+            try {
+                await api("/api/permissions", {
+                    method: "POST",
+                    body: { name, description, defaultValue },
+                });
+                closeModal("registerPermModal");
+                showToast(`权限节点 "${name}" 已保存`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        $("permCatalogContainer").addEventListener("click", async (e) => {
+            const btn = e.target.closest("[data-quick-rule]");
+            if (!btn) return;
+            const targetGroup = $("permGroupTargetSelect").value;
+            if (!targetGroup) {
+                showToast("请先创建一个权限组", "error");
+                return;
+            }
+            const rule = btn.dataset.quickRule;
+            try {
+                await api(`/api/groups/${encodeURIComponent(targetGroup)}/permissions`, {
+                    method: "POST",
+                    body: { rule },
+                });
+                showToast(`已向 "${targetGroup}" 添加规则 ${rule}`, "success");
+                await refreshAll();
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+
+        // 实时权限检测
+        $("checkPermForm").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const player = $("checkPlayerInput").value.trim();
+            const node = $("checkNodeInput").value.trim();
+            if (!player || !node) return;
+            try {
+                const res = await api(
+                    `/api/check?player=${encodeURIComponent(player)}&node=${encodeURIComponent(node)}`
+                );
+                renderCheckResult(res);
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
     }
 
-    // 设置玩家在组中的过期时间
-    async function setPlayerGroupExpiration(groupName, playerUuid, durationSeconds) {
-        if (!groupName || !playerUuid) {
-            showMessage('请先选择一个组和玩家！', true);
-            return;
-        }
-        try {
-            logDebug(`设置玩家 ${playerUuid} 在组 ${groupName} 的过期时间为 ${durationSeconds} 秒...`);
-            const response = await fetchWithTimeout(`/api/players/${playerUuid}/groups/${groupName}/expiration`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ durationSeconds })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                await fetchPlayerGroupExpirationTime(groupName, playerUuid); // 刷新过期时间显示
-                logDebug(`成功设置玩家 ${playerUuid} 在组 ${groupName} 的过期时间`);
-            } else {
-                logDebug(`设置玩家过期时间失败: ${data.error || response.statusText}`);
-                showMessage(`设置玩家过期时间失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            logDebug(`设置玩家过期时间异常: ${error.message}`);
-            showMessage('设置玩家过期时间失败: ' + error.message, true);
-        }
+    function openExpiryModal(uuid, playerName, groupName) {
+        state.expiryTarget = { uuid, groupName };
+        $("expiryTargetDesc").textContent = `玩家：${playerName} · 权限组：${groupName}`;
+        $("expiryPresetSelect").value = "0";
+        $("expiryCustomHoursWrap").classList.add("hidden");
+        openModal("expiryModal");
     }
 
-    // 初始化 - 打开调试信息并进行网络测试
-    debugInfo.classList.add('debug-show');
-    toggleDebugBtn.textContent = '隐藏调试信息';
-    
-    // 测试服务器连接
-    async function testServerConnection() {
-        logDebug('正在测试服务器连接...');
-        try {
-            const response = await fetchWithTimeout('/api/groups', {}, 5000);
-            logDebug(`服务器连接测试成功: ${response.status}`);
-            logDebug('正在获取权限组...');
-            fetchGroups();
-        } catch (error) {
-            logDebug(`服务器连接测试失败: ${error.message}`);
-            showMessage(`无法连接到服务器: ${error.message}。请检查服务器是否运行，或尝试刷新页面。`, true);
-        }
-    }
-    
-    // 运行测试
-    testServerConnection();
-    
-    // 创建组按钮添加加载状态
-    createGroupBtn.addEventListener('click', async () => {
-        const originalText = createGroupBtn.textContent;
-        createGroupBtn.textContent = '创建中...';
-        createGroupBtn.disabled = true;
-        
-        const name = newGroupNameInput.value.trim();
-        const description = newGroupDescriptionInput.value.trim();
-        if (!name) {
-            showMessage('组名称不能为空！', true);
-            createGroupBtn.textContent = originalText;
-            createGroupBtn.disabled = false;
-            return;
-        }
-        
-        try {
-            logDebug(`开始创建权限组: ${name}`);
-            const response = await fetchWithTimeout('/api/groups', {
-                method: 'POST',
-                body: JSON.stringify({ name, description })
-            });
-            
-            const data = await response.json();
-            if (response.ok) {
-                logDebug(`成功创建权限组: ${name}`);
-                showMessage(data.message);
-                newGroupNameInput.value = '';
-                newGroupDescriptionInput.value = '';
-                fetchGroups();
-            } else {
-                logDebug(`创建权限组失败: ${data.error || response.statusText}`);
-                showMessage(`创建组失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            logDebug(`创建权限组异常: ${error.message}`);
-            showMessage('创建组失败: ' + error.message, true);
-        } finally {
-            createGroupBtn.textContent = originalText;
-            createGroupBtn.disabled = false;
-        }
-    });
-
-    // 事件监听器：更新描述
-    updateDescriptionBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const newDescription = updateDescriptionInput.value.trim();
-        try {
-            const response = await fetchWithTimeout(`/api/groups/${currentGroup}/description`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ description: newDescription })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                selectGroup(currentGroup); // 刷新详情
-            } else {
-                showMessage(`更新描述失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('更新描述失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：设置优先级
-    updatePriorityBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const priority = parseInt(updatePriorityInput.value.trim());
-        if (isNaN(priority)) {
-            showMessage('优先级必须是数字！', true);
-            return;
-        }
-        try {
-            const response = await fetchWithTimeout(`/api/groups/${currentGroup}/priority`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ priority })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                selectGroup(currentGroup); // 刷新详情
-            } else {
-                showMessage(`设置优先级失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('设置优先级失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：添加权限
-    addPermissionBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const permission = addPermissionInput.value.trim();
-        if (!permission) {
-            showMessage('权限规则不能为空！', true);
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}/permissions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ permission })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                addPermissionInput.value = '';
-                fetchGroupPermissions(currentGroup); // 刷新权限列表
-            } else {
-                showMessage(`添加权限失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('添加权限失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：移除权限
-    removePermissionBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const permission = removePermissionInput.value.trim();
-        if (!permission) {
-            showMessage('权限规则不能为空！', true);
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}/permissions`, {
-                method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ permission })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                removePermissionInput.value = '';
-                fetchGroupPermissions(currentGroup); // 刷新权限列表
-            } else {
-                showMessage(`移除权限失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('移除权限失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：添加父组
-    addParentBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const parentGroup = addParentInput.value.trim();
-        if (!parentGroup) {
-            showMessage('父组名称不能为空！', true);
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}/parents`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ parentGroup })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                addParentInput.value = '';
-                fetchParentGroups(currentGroup); // 刷新父组列表
-            } else {
-                showMessage(`添加父组失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('添加父组失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：移除父组
-    removeParentBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const parentGroup = removeParentInput.value.trim();
-        if (!parentGroup) {
-            showMessage('父组名称不能为空！', true);
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}/parents`, {
-                method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ parentGroup })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                removeParentInput.value = '';
-                fetchParentGroups(currentGroup); // 刷新父组列表
-            } else {
-                showMessage(`移除父组失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('移除父组失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：添加玩家到组
-    addPlayerBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const playerUuid = addPlayerInput.value.trim();
-        if (!playerUuid) {
-            showMessage('玩家UUID不能为空！', true);
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}/players`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ playerUuid })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                addPlayerInput.value = '';
-                fetchPlayersInGroup(currentGroup); // 刷新玩家列表
-            } else {
-                showMessage(`添加玩家失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('添加玩家失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：从组移除玩家
-    removePlayerBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        const playerUuid = removePlayerInput.value.trim();
-        if (!playerUuid) {
-            showMessage('玩家UUID不能为空！', true);
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}/players`, {
-                method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ playerUuid })
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                removePlayerInput.value = '';
-                fetchPlayersInGroup(currentGroup); // 刷新玩家列表
-            } else {
-                showMessage(`移除玩家失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('移除玩家失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：删除组
-    deleteGroupBtn.addEventListener('click', async () => {
-        if (!currentGroup) return;
-        if (!confirm(`确定要删除组 "${currentGroup}" 吗？这将是不可逆的！`)) {
-            return;
-        }
-        try {
-            const response = await fetch(`/api/groups/${currentGroup}`, {
-                method: 'DELETE'
-            });
-            const data = await response.json();
-            if (response.ok) {
-                showMessage(data.message);
-                currentGroup = null;
-                groupDetailsSection.style.display = 'none'; // 隐藏详情
-                fetchGroups(); // 刷新组列表
-            } else {
-                showMessage(`删除组失败: ${data.error || response.statusText}`, true);
-            }
-        } catch (error) {
-            showMessage('删除组失败: ' + error.message, true);
-        }
-    });
-
-    // 事件监听器：设置过期时间
-    setExpirationBtn.addEventListener('click', async () => {
-        if (!currentGroup || !currentPlayerUuid) {
-            showMessage('请先选择一个组和玩家！', true);
-            return;
-        }
-        const durationSeconds = parseInt(setExpirationInput.value.trim());
-        if (isNaN(durationSeconds)) {
-            showMessage('过期时间必须是数字！', true);
-            return;
-        }
-        await setPlayerGroupExpiration(currentGroup, currentPlayerUuid, durationSeconds);
-    });
-
-    // 事件监听器：清除过期时间 (设置为0表示永不过期)
-    clearExpirationBtn.addEventListener('click', async () => {
-        if (!currentGroup || !currentPlayerUuid) {
-            showMessage('请先选择一个组和玩家！', true);
-            return;
-        }
-        if (!confirm(`确定要清除玩家 ${currentPlayerUuid} 在组 ${currentGroup} 的过期时间吗？这将使其永不过期。`)) {
-            return;
-        }
-        await setPlayerGroupExpiration(currentGroup, currentPlayerUuid, 0); // 0 表示永不过期
-    });
-
-    // 初始加载组
-    fetchGroups();
-});
+    bindEvents();
+    checkAuthAndBoot();
+})();

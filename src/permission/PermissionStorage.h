@@ -58,6 +58,7 @@ public:
      * @return 包含所有权限名称的字符串向量。
      */
     std::vector<std::string>              fetchAllPermissionNames();
+    std::vector<PermissionDefinition>     fetchAllPermissionDefinitions();
     /**
      * @brief 获取所有默认权限的名称。
      * @return 包含所有默认权限名称的字符串向量。

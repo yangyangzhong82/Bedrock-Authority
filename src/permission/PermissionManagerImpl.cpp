@@ -311,6 +311,10 @@ std::vector<std::string> PermissionManager::PermissionManagerImpl::getAllPermiss
     return m_storage->fetchAllPermissionNames();
 }
 
+std::vector<PermissionDefinition> PermissionManager::PermissionManagerImpl::getAllPermissionDefinitions() {
+    return m_storage->fetchAllPermissionDefinitions();
+}
+
 /**
  * @brief 创建一个新组。
  * @param groupName 组名称。

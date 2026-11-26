@@ -73,7 +73,8 @@ public:
      * @brief 获取所有已注册的权限名称。
      * @return 包含所有权限名称的向量。
      */
-    std::vector<std::string> getAllPermissions();
+    std::vector<std::string>          getAllPermissions();
+    std::vector<PermissionDefinition> getAllPermissionDefinitions();
 
     // --- 组管理功能 ---
     /**

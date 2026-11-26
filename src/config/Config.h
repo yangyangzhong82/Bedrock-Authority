@@ -22,9 +22,10 @@ struct Config {
 
     // HTTP Server Config
     bool         http_server_enabled     = true;
-    std::string  http_server_host        = "0.0.0.0";
+    std::string  http_server_host        = "127.0.0.1";
     unsigned int http_server_port        = 8080;
     std::string  http_server_static_path = "http_static";
+    std::string  http_server_token; // 网页管理访问令牌（留空表示不启用鉴权，公网监听时强烈建议填写）
 
     // Cache Warmup Config
     bool         enable_cache_warmup  = true; // 是否在启动时预热缓存

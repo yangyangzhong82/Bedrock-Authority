@@ -71,6 +71,10 @@ bool PermissionManager::permissionExists(const std::string& name) { return m_pim
  */
 std::vector<std::string> PermissionManager::getAllPermissions() { return m_pimpl->getAllPermissions(); }
 
+std::vector<PermissionDefinition> PermissionManager::getAllPermissionDefinitions() {
+    return m_pimpl->getAllPermissionDefinitions();
+}
+
 /**
  * @brief 创建一个权限组。
  * @param groupName 组名称。

@@ -202,6 +202,29 @@ std::vector<std::string> PermissionStorage::fetchAllPermissionNames() {
     return list;
 }
 
+std::vector<PermissionDefinition> PermissionStorage::fetchAllPermissionDefinitions() {
+    if (!m_db) return {};
+    std::vector<PermissionDefinition> list;
+    std::string                       sql  = "SELECT name, description, default_value FROM permissions ORDER BY name ASC;";
+    auto                              rows = m_db->queryPrepared(sql, {});
+    for (const auto& row : rows) {
+        if (row.empty() || row[0].empty()) continue;
+        PermissionDefinition def;
+        def.name         = row[0];
+        def.description  = row.size() >= 2 ? row[1] : "";
+        def.defaultValue = false;
+        if (row.size() >= 3 && !row[2].empty()) {
+            try {
+                def.defaultValue = (std::stoi(row[2]) != 0);
+            } catch (const std::exception&) {
+                def.defaultValue = false;
+            }
+        }
+        list.push_back(std::move(def));
+    }
+    return list;
+}
+
 /**
  * @brief 获取所有默认权限的名称。
  * @return 包含所有默认权限名称的字符串向量。

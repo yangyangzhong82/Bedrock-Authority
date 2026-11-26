@@ -19,7 +19,7 @@ end
 add_requires("levibuildscript")
 add_requires("sqlite3 3.53.0+0")
 add_requires("legacyremotecall", {optional = true})
-add_requires("drogon")
+add_requires("cpp-httplib", {configs = {ssl = false}})
 add_requires("mysql")
 add_requires("postgresql")
 
@@ -54,7 +54,7 @@ target("Bedrock-Authority") -- Change this to your mod name.
             {tools = {"clang_cl"}}
         )
     end
-    add_packages("levilamina", "sqlite3", "drogon")
+    add_packages("levilamina", "sqlite3", "cpp-httplib")
     if has_package("legacyremotecall") then
         add_packages("legacyremotecall")
         add_defines("BA_WITH_LEGACY_REMOTE_CALL=1")
@@ -77,31 +77,7 @@ target("Bedrock-Authority") -- Change this to your mod name.
         )
         add_links("delayimp")
     end
-    -- Fix jsoncpp conflict: bedrock_runtime_api.lib contains partial jsoncpp symbols that conflict with drogon's jsoncpp
-    -- Solution: Remove jsoncpp from package links before prelink, then add it back after prelink
-    on_config(function(target)
-        -- Remove jsoncpp from package links to prevent prelink.exe from processing it
-        for _, pkg in pairs(target:pkgs()) do
-            local links = pkg:get("links")
-            if links then
-                local newlinks = {}
-                for _, link in ipairs(links) do
-                    if link ~= "jsoncpp" then
-                        table.insert(newlinks, link)
-                    end
-                end
-                pkg:set("links", newlinks)
-            end
-        end
-    end)
-    -- After prelink generates bedrock_runtime_api.lib, add jsoncpp.lib back for final linking
-    after_link(function(target)
-        -- jsoncpp will be linked via linkdirs already set by the package
-    end)
-    before_link(function(target)
-        -- Re-add jsoncpp for final link without hardcoded local package path.
-        target:add("links", "jsoncpp", {public = true})
-    end)
+
     set_kind("shared")
     set_languages("c++20")
     set_symbols("debug")
@@ -127,4 +103,12 @@ target("Bedrock-Authority") -- Change this to your mod name.
         os.mkdir(eventdir)
         os.cp(path.join(os.projectdir(), "src", "permission", "events", "*.h"), eventdir)
         os.cp(path.join(target:targetdir(), target:name() .. ".lib"), libdir)
+        local moddir = path.join(bindir, target:name())
+        local staticSrc = path.join(os.projectdir(), "src", "http_static")
+        if os.isdir(staticSrc) then
+            local staticDst = path.join(moddir, "http_static")
+            if os.isdir(staticDst) then os.rmdir(staticDst) end
+            os.mkdir(moddir)
+            os.cp(staticSrc, moddir)
+        end
         end)

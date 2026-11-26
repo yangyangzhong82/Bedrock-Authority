@@ -16,6 +16,7 @@
 - **多数据库后端**：内置 SQLite（开箱即用），也支持 MySQL 和 PostgreSQL。
 - **内存缓存与热重载**：权限查询走内存缓存，修改后同步失效；支持游戏内 `/ba reload` 热重载缓存与运行时配置。
 - **双语命令与细粒度授权**：支持英文与中文两套命令写法，每条管理命令都有独立的权限节点。
+- **网页管理面板**：内置开箱即用的可视化管理页面，支持权限组、继承、优先级、玩家临时授权、节点库一键授权与实时权限检测，并支持访问令牌保护。
 - **开发者 API**：提供 C++ 接口、事件总线钩子，以及基于 LegacyRemoteCall 的脚本 API。
 
 ## 安装
@@ -78,9 +79,10 @@ lip install github.com/yangyangzhong82/Bedrock-Authority
     "postgresql_db": "ba",
     "postgresql_port": 5432,
     "http_server_enabled": true,
-    "http_server_host": "0.0.0.0",
+    "http_server_host": "127.0.0.1",
     "http_server_port": 8080,
     "http_server_static_path": "http_static",
+    "http_server_token": "",
     "enable_cache_warmup": true,
     "cache_worker_threads": 4,
     "cleanup_interval_seconds": 60,
@@ -99,12 +101,16 @@ lip install github.com/yangyangzhong82/Bedrock-Authority
 | `enable_cache_warmup` | bool | `true` | 是 | 启动或重载时是否预热缓存，加快首次权限查询。 |
 | `cleanup_interval_seconds` | int | `60` | 是（须 `> 0`） | 后台清理已过期临时成员记录的时间间隔（秒）。 |
 | `default_group` | string | `"default"` | 是 | 默认权限组名称。非空且组不存在时启动会自动创建；留空 `""` 表示禁用默认组。 |
+| `http_server_enabled` | bool | `true` | 否（需重启） | 是否启用内置网页管理面板。 |
+| `http_server_host` | string | `"127.0.0.1"` | 否（需重启） | 网页管理监听地址；默认仅本机访问，如需公网或局域网访问可改为 `"0.0.0.0"` 并配置 `http_server_token`。 |
+| `http_server_port` | int | `8080` | 否（需重启） | 网页管理监听端口。 |
+| `http_server_static_path` | string | `"http_static"` | 否（需重启） | 网页静态资源目录（相对模组目录或绝对路径）。 |
+| `http_server_token` | string | `""` | 是 | 网页管理访问令牌。留空表示不启用鉴权；若对外暴露监听地址，强烈建议设置强令牌。 |
 
 ### 历史保留配置项
 
 以下字段为了兼容旧版配置文件仍保留在 `config.json` 中，当前版本**不会生效**，保持默认即可：
 
-- `http_server_enabled`、`http_server_host`、`http_server_port`、`http_server_static_path`：网页管理功能已移除。
 - `cache_worker_threads`：缓存已改为同步失效机制，不再使用后台失效线程池。
 
 ## 文档导航

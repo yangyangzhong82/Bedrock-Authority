@@ -58,7 +58,8 @@ public:
      * @brief 获取所有已注册的权限。
      * @return 包含所有权限名称的字符串向量。
      */
-    BA_API std::vector<std::string> getAllPermissions();
+    BA_API std::vector<std::string>          getAllPermissions();
+    BA_API std::vector<PermissionDefinition> getAllPermissionDefinitions();
 
     // --- 组管理 ---
     /**

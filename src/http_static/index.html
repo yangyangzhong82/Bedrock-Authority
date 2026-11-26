@@ -3,101 +3,517 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>权限组管理</title>
-    <link rel="stylesheet" href="style.css">
-    <style>
-        #debugInfo {
-            margin-top: 20px;
-            padding: 10px;
-            border: 1px solid #ccc;
-            background-color: #f5f5f5;
-            max-height: 200px;
-            overflow-y: auto;
-            font-family: monospace;
-            white-space: pre-wrap;
-            display: none;
-        }
-        .debug-show {
-            display: block !important;
-        }
-    </style>
+    <title>Bedrock Authority · 服务器权限管理</title>
+    <link rel="icon" href="/logo.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-    <div class="container">
-        <h1>权限组管理</h1>
-
-        <div class="section">
-            <h2>创建新权限组</h2>
-            <input type="text" id="newGroupName" placeholder="组名称">
-            <input type="text" id="newGroupDescription" placeholder="描述 (可选)">
-            <button id="createGroupBtn">创建组</button>
-            <button id="toggleDebugBtn" style="background-color: #888; float: right;">显示调试信息</button>
-        </div>
-
-        <div id="debugInfo">调试信息将显示在这里...</div>
-
-        <div class="section">
-            <h2>现有权限组</h2>
-            <ul id="groupList">
-                <!-- 权限组将在这里动态加载 -->
-            </ul>
-        </div>
-
-        <div class="section">
-            <h2>组详情与操作</h2>
-            <div id="groupDetails" style="display: none;">
-                <h3>组名: <span id="detailGroupName"></span></h3>
-                <p>ID: <span id="detailGroupId"></span></p>
-                <p>描述: <span id="detailGroupDescription"></span></p>
-                <p>优先级: <span id="detailGroupPriority"></span></p>
-
-                <div class="group-actions">
-                    <h4>更新描述</h4>
-                    <input type="text" id="updateDescriptionInput" placeholder="新描述">
-                    <button id="updateDescriptionBtn">更新</button>
-
-                    <h4>设置优先级</h4>
-                    <input type="number" id="updatePriorityInput" placeholder="新优先级">
-                    <button id="updatePriorityBtn">设置</button>
-
-                    <h4>管理权限</h4>
-                    <input type="text" id="addPermissionInput" placeholder="添加权限 (例如: mymod.command.use)">
-                    <button id="addPermissionBtn">添加权限</button>
-                    <input type="text" id="removePermissionInput" placeholder="移除权限 (例如: -mymod.command.use)">
-                    <button id="removePermissionBtn">移除权限</button>
-                    <p>直接权限:</p>
-                    <ul id="directPermissionsList"></ul>
-                    <p>生效权限 (含继承):</p>
-                    <ul id="effectivePermissionsList"></ul>
-
-                    <h4>管理继承</h4>
-                    <input type="text" id="addParentInput" placeholder="添加父组名称">
-                    <button id="addParentBtn">添加父组</button>
-                    <input type="text" id="removeParentInput" placeholder="移除父组名称">
-                    <button id="removeParentBtn">移除父组</button>
-                    <p>父组:</p>
-                    <ul id="parentGroupsList"></ul>
-
-                    <h4>管理玩家</h4>
-                    <input type="text" id="addPlayerInput" placeholder="添加玩家UUID">
-                    <button id="addPlayerBtn">添加玩家</button>
-                    <input type="text" id="removePlayerInput" placeholder="移除玩家UUID">
-                    <button id="removePlayerBtn">移除玩家</button>
-                    <p>组内玩家:</p>
-                    <ul id="playersInGroupList"></ul>
-
-                    <h4>管理玩家权限组过期时间</h4>
-                    <p>过期时间: <span id="playerGroupExpirationTime">N/A</span></p>
-                    <input type="number" id="setExpirationInput" placeholder="过期时间 (秒, 0为永不过期)">
-                    <button id="setExpirationBtn">设置过期时间</button>
-                    <button id="clearExpirationBtn">清除过期时间</button>
-
-                    <button id="deleteGroupBtn" class="delete-btn">删除此组</button>
+    <div id="app" class="app-shell">
+        <aside class="sidebar">
+            <div class="brand">
+                <img src="/logo.svg" alt="Bedrock Authority" class="brand-logo">
+                <div>
+                    <div class="brand-title">Bedrock Authority</div>
+                    <div class="brand-sub">服务器权限管理面板</div>
                 </div>
             </div>
+
+            <nav class="nav" aria-label="主导航">
+                <button class="nav-item active" data-view="groups">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/></svg>
+                    </span>
+                    <span class="nav-label">权限组</span>
+                    <span class="nav-badge" id="navGroupCount">0</span>
+                </button>
+                <button class="nav-item" data-view="players">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                    </span>
+                    <span class="nav-label">玩家权限</span>
+                    <span class="nav-badge" id="navPlayerCount">0</span>
+                </button>
+                <button class="nav-item" data-view="permissions">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                    </span>
+                    <span class="nav-label">权限节点库</span>
+                    <span class="nav-badge" id="navPermCount">0</span>
+                </button>
+                <button class="nav-item" data-view="check">
+                    <span class="nav-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><polyline points="8 11 10.5 13.5 14.5 9"/></svg>
+                    </span>
+                    <span class="nav-label">权限检测</span>
+                </button>
+            </nav>
+
+            <div class="sidebar-footer">
+                <div class="server-pill">
+                    <span class="status-dot" id="serverStatusDot"></span>
+                    <span id="serverStatusText">已连接服务器</span>
+                </div>
+                <div class="sidebar-meta">
+                    <span>数据库：<strong id="sidebarDbType">-</strong></span>
+                    <span>默认组：<strong id="sidebarDefaultGroup">未设置</strong></span>
+                </div>
+                <div class="sidebar-actions">
+                    <button class="btn btn-subtle btn-sm" id="reloadServerBtn" title="重新加载缓存和运行时配置">重载配置</button>
+                    <button class="btn btn-subtle btn-sm hidden" id="logoutBtn" title="清除当前浏览器保存的令牌">退出令牌</button>
+                </div>
+            </div>
+        </aside>
+
+        <main class="main">
+            <header class="topbar">
+                <div class="topbar-left">
+                    <h1 id="pageTitle">权限组管理</h1>
+                    <p id="pageDesc">按角色组织服务器权限，支持继承、优先级覆盖和临时成员授权。</p>
+                </div>
+                <div class="topbar-stats">
+                    <div class="stat-chip">
+                        <span class="stat-label">在线玩家</span>
+                        <span class="stat-value" id="statOnline">0</span>
+                    </div>
+                    <div class="stat-chip">
+                        <span class="stat-label">权限组</span>
+                        <span class="stat-value" id="statGroups">0</span>
+                    </div>
+                    <div class="stat-chip">
+                        <span class="stat-label">已注册节点</span>
+                        <span class="stat-value" id="statPerms">0</span>
+                    </div>
+                    <button class="btn btn-ghost btn-sm" id="refreshAllBtn" title="刷新当前数据">刷新</button>
+                </div>
+            </header>
+
+            <!-- 视图 1：权限组工作台 -->
+            <section id="view-groups" class="view active">
+                <div class="split-layout">
+                    <div class="panel list-panel">
+                        <div class="panel-header">
+                            <div class="search-box">
+                                <input type="search" id="groupSearchInput" placeholder="搜索权限组..." autocomplete="off">
+                            </div>
+                            <button class="btn btn-primary btn-sm" id="openCreateGroupBtn">+ 新建权限组</button>
+                        </div>
+                        <div class="list-hint">
+                            <span>按优先级从高到低排列，数字越大越优先</span>
+                        </div>
+                        <div id="groupList" class="item-list"></div>
+                    </div>
+
+                    <div class="panel detail-panel" id="groupDetailPanel">
+                        <div id="groupEmptyState" class="empty-state">
+                            <div class="empty-icon">🛡️</div>
+                            <h3>选择一个权限组开始管理</h3>
+                            <p>在左侧点击任意权限组，即可配置它的权限规则、继承关系和成员名单，或新建一个权限组。</p>
+                        </div>
+
+                        <div id="groupDetailContent" class="detail-content hidden">
+                            <div class="detail-header">
+                                <div>
+                                    <div class="detail-title-row">
+                                        <h2 id="detailGroupName">-</h2>
+                                        <span class="badge badge-priority" id="detailGroupPriorityBadge">优先级 0</span>
+                                        <span class="badge badge-default hidden" id="detailGroupDefaultBadge">默认组</span>
+                                    </div>
+                                    <p class="detail-subtitle" id="detailGroupDesc">暂无描述</p>
+                                </div>
+                                <div class="detail-actions">
+                                    <button class="btn btn-subtle btn-sm" id="toggleDefaultGroupBtn">设为默认组</button>
+                                    <button class="btn btn-danger-ghost btn-sm" id="deleteGroupBtn">删除组</button>
+                                </div>
+                            </div>
+
+                            <div class="tabs" role="tablist">
+                                <button class="tab active" data-group-tab="permissions">权限规则</button>
+                                <button class="tab" data-group-tab="members">组成员</button>
+                                <button class="tab" data-group-tab="inheritance">继承关系</button>
+                                <button class="tab" data-group-tab="settings">基础设置</button>
+                            </div>
+
+                            <!-- 子页签：权限规则 -->
+                            <div class="tab-panel active" data-group-panel="permissions">
+                                <div class="rule-composer">
+                                    <div class="segmented" id="ruleModeSwitch" role="group" aria-label="规则类型">
+                                        <button type="button" class="seg-btn active allow" data-mode="allow">允许</button>
+                                        <button type="button" class="seg-btn deny" data-mode="deny">拒绝 (-)</button>
+                                    </div>
+                                    <div class="composer-input-wrap">
+                                        <input type="text" id="newRuleInput" list="registeredNodeDatalist" placeholder="输入节点或通配符，例如 shop.* 或 essentials.fly" autocomplete="off">
+                                        <datalist id="registeredNodeDatalist"></datalist>
+                                    </div>
+                                    <button class="btn btn-primary" id="addRuleBtn">添加规则</button>
+                                </div>
+                                <div class="helper-tip">
+                                    提示：<code>*</code> 可匹配任意后缀；选择“拒绝”会自动添加 <code>-</code> 前缀。同时命中多条规则时，更具体的规则优先生效。
+                                </div>
+
+                                <div class="section-block">
+                                    <div class="section-head">
+                                        <h3>本组直接配置的规则 <span class="count-pill" id="directRuleCount">0</span></h3>
+                                        <input type="search" class="mini-search" id="groupRuleFilter" placeholder="筛选规则...">
+                                    </div>
+                                    <div id="directRulesList" class="rule-list"></div>
+                                </div>
+
+                                <div class="section-block">
+                                    <div class="section-head">
+                                        <h3>最终生效规则预览（含继承） <span class="count-pill" id="effectiveRuleCount">0</span></h3>
+                                        <span class="muted-note">按匹配优先级从上到下排序</span>
+                                    </div>
+                                    <div id="effectiveRulesList" class="rule-chips"></div>
+                                </div>
+                            </div>
+
+                            <!-- 子页签：组成员 -->
+                            <div class="tab-panel" data-group-panel="members">
+                                <div class="inline-form">
+                                    <div class="field grow">
+                                        <label for="addMemberInput">玩家名或 UUID</label>
+                                        <input type="text" id="addMemberInput" list="knownPlayerDatalist" placeholder="输入玩家名（支持在线与离线）或 UUID" autocomplete="off">
+                                        <datalist id="knownPlayerDatalist"></datalist>
+                                    </div>
+                                    <div class="field">
+                                        <label for="addMemberDurationPreset">有效期</label>
+                                        <select id="addMemberDurationPreset">
+                                            <option value="0">永久</option>
+                                            <option value="3600">1 小时</option>
+                                            <option value="86400">1 天</option>
+                                            <option value="604800">7 天</option>
+                                            <option value="2592000">30 天</option>
+                                            <option value="custom">自定义小时...</option>
+                                        </select>
+                                    </div>
+                                    <div class="field hidden" id="addMemberCustomHoursWrap">
+                                        <label for="addMemberCustomHours">小时数</label>
+                                        <input type="number" id="addMemberCustomHours" min="0.01" step="0.5" value="24">
+                                    </div>
+                                    <div class="field action-field">
+                                        <button class="btn btn-primary" id="addMemberBtn">加入本组</button>
+                                    </div>
+                                </div>
+                                <div id="groupMembersList" class="member-list"></div>
+                            </div>
+
+                            <!-- 子页签：继承关系 -->
+                            <div class="tab-panel" data-group-panel="inheritance">
+                                <div class="info-banner">
+                                    让当前权限组继承父组后，会自动获得父组及其所有上级组的权限规则。若规则冲突，优先级更高的组会覆盖低优先级组。
+                                </div>
+                                <div class="inline-form">
+                                    <div class="field grow">
+                                        <label for="addParentSelect">添加直接父权限组</label>
+                                        <select id="addParentSelect"></select>
+                                    </div>
+                                    <div class="field action-field">
+                                        <button class="btn btn-primary" id="addParentBtn">添加继承</button>
+                                    </div>
+                                </div>
+
+                                <div class="section-block">
+                                    <div class="section-head">
+                                        <h3>直接继承的父组</h3>
+                                    </div>
+                                    <div id="directParentsList" class="tag-list"></div>
+                                </div>
+
+                                <div class="section-block">
+                                    <div class="section-head">
+                                        <h3>完整祖先链（含间接继承）</h3>
+                                    </div>
+                                    <div id="allAncestorsList" class="tag-list"></div>
+                                </div>
+                            </div>
+
+                            <!-- 子页签：基础设置 -->
+                            <div class="tab-panel" data-group-panel="settings">
+                                <form id="groupSettingsForm" class="settings-form">
+                                    <div class="field">
+                                        <label for="editGroupDesc">权限组描述</label>
+                                        <input type="text" id="editGroupDesc" placeholder="例如：赞助玩家组，拥有飞行与传送权限">
+                                    </div>
+                                    <div class="field">
+                                        <label for="editGroupPriority">优先级（整数，越大越优先）</label>
+                                        <input type="number" id="editGroupPriority" step="1" value="0">
+                                        <small>当玩家同时属于多个组，或子组与父组配置了同名规则时，优先级高的组胜出。</small>
+                                    </div>
+                                    <div class="form-actions">
+                                        <button type="submit" class="btn btn-primary">保存设置</button>
+                                    </div>
+                                </form>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 视图 2：玩家权限 -->
+            <section id="view-players" class="view">
+                <div class="split-layout">
+                    <div class="panel list-panel">
+                        <div class="panel-header">
+                            <div class="search-box">
+                                <input type="search" id="playerSearchInput" placeholder="搜索玩家名或输入 UUID 回车查询..." autocomplete="off">
+                            </div>
+                            <label class="checkbox-pill">
+                                <input type="checkbox" id="onlineOnlyToggle">
+                                <span>仅看在线</span>
+                            </label>
+                        </div>
+                        <div class="list-hint">
+                            <span>未显式入组的玩家会自动套用默认权限组</span>
+                        </div>
+                        <div id="playerList" class="item-list"></div>
+                    </div>
+
+                    <div class="panel detail-panel">
+                        <div id="playerEmptyState" class="empty-state">
+                            <div class="empty-icon">👤</div>
+                            <h3>选择一名玩家查看权限</h3>
+                            <p>点击左侧玩家列表，或在搜索框输入完整 UUID 并按回车，即可管理该玩家的权限组、临时时长和生效权限。</p>
+                        </div>
+
+                        <div id="playerDetailContent" class="detail-content hidden">
+                            <div class="detail-header">
+                                <div class="player-identity">
+                                    <div class="avatar-circle" id="playerAvatar">?</div>
+                                    <div>
+                                        <div class="detail-title-row">
+                                            <h2 id="detailPlayerName">-</h2>
+                                            <span class="badge" id="detailPlayerStatus">离线</span>
+                                        </div>
+                                        <div class="uuid-line">
+                                            <code id="detailPlayerUuid">-</code>
+                                            <button class="btn-link" id="copyPlayerUuidBtn" type="button">复制 UUID</button>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="detail-actions">
+                                    <button class="btn btn-subtle btn-sm" id="quickCheckPlayerBtn">去检测该玩家权限</button>
+                                </div>
+                            </div>
+
+                            <div class="section-block">
+                                <div class="section-head">
+                                    <h3>分配权限组</h3>
+                                </div>
+                                <div class="inline-form">
+                                    <div class="field grow">
+                                        <label for="assignGroupSelect">目标权限组</label>
+                                        <select id="assignGroupSelect"></select>
+                                    </div>
+                                    <div class="field">
+                                        <label for="assignDurationPreset">有效期</label>
+                                        <select id="assignDurationPreset">
+                                            <option value="0">永久</option>
+                                            <option value="3600">1 小时</option>
+                                            <option value="86400">1 天</option>
+                                            <option value="604800">7 天</option>
+                                            <option value="2592000">30 天</option>
+                                            <option value="custom">自定义小时...</option>
+                                        </select>
+                                    </div>
+                                    <div class="field hidden" id="assignCustomHoursWrap">
+                                        <label for="assignCustomHours">小时数</label>
+                                        <input type="number" id="assignCustomHours" min="0.01" step="0.5" value="24">
+                                    </div>
+                                    <div class="field action-field">
+                                        <button class="btn btn-primary" id="assignGroupBtn">加入组</button>
+                                    </div>
+                                </div>
+                                <div id="playerDefaultNotice" class="info-banner hidden">
+                                    该玩家当前没有显式加入任何组，系统正自动为其套用默认权限组。将其加入任意权限组后，将改为只使用所加入组的权限。
+                                </div>
+                                <div id="playerGroupsList" class="member-list"></div>
+                            </div>
+
+                            <div class="section-block">
+                                <div class="section-head">
+                                    <h3>当前生效的所有权限规则 <span class="count-pill" id="playerEffectivePermCount">0</span></h3>
+                                    <input type="search" class="mini-search" id="playerPermFilter" placeholder="筛选节点...">
+                                </div>
+                                <div id="playerEffectivePermsList" class="rule-chips"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 视图 3：权限节点库 -->
+            <section id="view-permissions" class="view">
+                <div class="panel full-panel">
+                    <div class="panel-header wrap-header">
+                        <div class="search-box wide">
+                            <input type="search" id="permCatalogSearch" placeholder="按节点名或描述搜索，例如 bedrockauthority.admin..." autocomplete="off">
+                        </div>
+                        <div class="header-right">
+                            <select id="permGroupTargetSelect" aria-label="快捷授权目标组" title="用于下方一键授予或拒绝权限组"></select>
+                            <button class="btn btn-primary btn-sm" id="openRegisterPermBtn">+ 注册新节点</button>
+                        </div>
+                    </div>
+                    <div class="list-hint">
+                        <span>这里展示所有已注册的权限节点及其默认值；你可以直接点击右侧按钮一键授予或拒绝给上方选中的权限组。</span>
+                    </div>
+                    <div id="permCatalogContainer" class="catalog-container"></div>
+                </div>
+            </section>
+
+            <!-- 视图 4：权限检测 -->
+            <section id="view-check" class="view">
+                <div class="panel full-panel check-panel">
+                    <div class="check-intro">
+                        <h2>实时权限诊断</h2>
+                        <p>输入玩家和权限节点，立即查看最终判定结果以及具体命中了哪一条规则或默认值。</p>
+                    </div>
+                    <form id="checkPermForm" class="check-form">
+                        <div class="field">
+                            <label for="checkPlayerInput">玩家名或 UUID</label>
+                            <input type="text" id="checkPlayerInput" list="knownPlayerDatalist" placeholder="例如 Steve 或完整 UUID" autocomplete="off" required>
+                        </div>
+                        <div class="field">
+                            <label for="checkNodeInput">要检测的权限节点</label>
+                            <input type="text" id="checkNodeInput" list="registeredNodeDatalist" placeholder="例如 bedrockauthority.admin.group.create" autocomplete="off" required>
+                        </div>
+                        <div class="field action-field">
+                            <button type="submit" class="btn btn-primary">立即检测</button>
+                        </div>
+                    </form>
+
+                    <div id="checkResultCard" class="check-result hidden"></div>
+
+                    <div class="rules-guide">
+                        <h3>权限判定顺序速查</h3>
+                        <ol>
+                            <li><strong>先按权限组优先级合并</strong>：收集玩家直接加入的组和继承的父组，优先级数字越大越覆盖低优先级组的同名规则。</li>
+                            <li><strong>再按规则具体程度匹配</strong>：更长、更具体的规则优先于通配符（例如 <code>-shop.admin</code> 优先于 <code>shop.*</code>）。</li>
+                            <li><strong>最后回退默认值</strong>：没有任何规则命中时，使用节点注册时的默认值；未注册节点默认拒绝。</li>
+                        </ol>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- 弹窗：新建权限组 -->
+    <div id="createGroupModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="createGroupTitle">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="createGroupTitle">新建权限组</h3>
+                <button class="icon-close" data-close-modal="createGroupModal" aria-label="关闭">&times;</button>
+            </div>
+            <form id="createGroupForm" class="modal-body">
+                <div class="field">
+                    <label for="newGroupName">组名称 *</label>
+                    <input type="text" id="newGroupName" placeholder="例如 vip、helper、admin" required autocomplete="off">
+                </div>
+                <div class="field">
+                    <label for="newGroupDesc">描述（可选）</label>
+                    <input type="text" id="newGroupDesc" placeholder="简单说明这个组面向哪类玩家" autocomplete="off">
+                </div>
+                <div class="field">
+                    <label for="newGroupPriority">优先级（整数，默认 0）</label>
+                    <input type="number" id="newGroupPriority" step="1" value="0">
+                </div>
+                <div class="field">
+                    <label for="newGroupParent">初始继承父组（可选）</label>
+                    <select id="newGroupParent">
+                        <option value="">不继承任何组</option>
+                    </select>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" data-close-modal="createGroupModal">取消</button>
+                    <button type="submit" class="btn btn-primary">创建权限组</button>
+                </div>
+            </form>
         </div>
     </div>
 
-    <script src="app.js"></script>
+    <!-- 弹窗：注册权限节点 -->
+    <div id="registerPermModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="registerPermTitle">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="registerPermTitle">注册 / 更新权限节点</h3>
+                <button class="icon-close" data-close-modal="registerPermModal" aria-label="关闭">&times;</button>
+            </div>
+            <form id="registerPermForm" class="modal-body">
+                <div class="field">
+                    <label for="regPermName">节点名称 *</label>
+                    <input type="text" id="regPermName" placeholder="例如 myplugin.command.fly" required autocomplete="off">
+                </div>
+                <div class="field">
+                    <label for="regPermDesc">说明（可选）</label>
+                    <input type="text" id="regPermDesc" placeholder="例如 允许玩家使用飞行指令" autocomplete="off">
+                </div>
+                <div class="field">
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="regPermDefault">
+                        <span>未配置任何组规则时，默认允许所有玩家拥有此权限</span>
+                    </label>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" data-close-modal="registerPermModal">取消</button>
+                    <button type="submit" class="btn btn-primary">保存节点</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- 弹窗：修改成员有效期 -->
+    <div id="expiryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="expiryModalTitle">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3 id="expiryModalTitle">修改成员有效期</h3>
+                <button class="icon-close" data-close-modal="expiryModal" aria-label="关闭">&times;</button>
+            </div>
+            <form id="expiryForm" class="modal-body">
+                <p class="muted-note" id="expiryTargetDesc"></p>
+                <div class="field">
+                    <label for="expiryPresetSelect">新的有效期（从现在重新计算）</label>
+                    <select id="expiryPresetSelect">
+                        <option value="0">永久</option>
+                        <option value="3600">1 小时</option>
+                        <option value="86400">1 天</option>
+                        <option value="604800">7 天</option>
+                        <option value="2592000">30 天</option>
+                        <option value="custom">自定义小时...</option>
+                    </select>
+                </div>
+                <div class="field hidden" id="expiryCustomHoursWrap">
+                    <label for="expiryCustomHours">小时数</label>
+                    <input type="number" id="expiryCustomHours" min="0.01" step="0.5" value="24">
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" data-close-modal="expiryModal">取消</button>
+                    <button type="submit" class="btn btn-primary">保存有效期</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- 弹窗：访问令牌登录 -->
+    <div id="authOverlay" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+        <div class="modal-card auth-card">
+            <div class="auth-head">
+                <img src="/logo.svg" alt="" class="brand-logo">
+                <h2 id="authTitle">请输入管理面板令牌</h2>
+                <p>服务器已在 <code>config.json</code> 中启用 <code>http_server_token</code> 访问保护。</p>
+            </div>
+            <form id="authForm" class="modal-body">
+                <div class="field">
+                    <label for="authTokenInput">访问令牌</label>
+                    <input type="password" id="authTokenInput" placeholder="输入 config.json 中的 http_server_token" required autocomplete="current-password">
+                </div>
+                <div id="authErrorText" class="error-inline hidden"></div>
+                <button type="submit" class="btn btn-primary full-width">验证并进入面板</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- 全局提示 Toast 容器 -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <script src="/app.js"></script>
 </body>
 </html>

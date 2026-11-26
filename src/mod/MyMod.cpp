@@ -3,6 +3,7 @@
 
 #include "command/Command.h"
 #include "db/DatabaseFactory.h"
+#include "http/HttpServer.h"
 #include "ll/api/Config.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include "permission/PermissionManager.h" // 添加 PermissionManager 头文件
@@ -65,6 +66,10 @@ bool MyMod::load() {
             applyDefaultGroupConfig(config_.default_group);
             getSelf().getLogger().info("PermissionManager initialized with the database connection.");
 
+            // 初始化 HttpServer
+            httpServer_ =
+                std::make_unique<http::HttpServer>(getSelf(), config_, permission::PermissionManager::getInstance());
+
             // 初始化 CleanupScheduler
             m_cleanupScheduler = std::make_unique<permission::CleanupScheduler>(config_.cleanup_interval_seconds);
             getSelf().getLogger().info("CleanupScheduler initialized with interval {} seconds.", config_.cleanup_interval_seconds);
@@ -103,6 +108,10 @@ bool MyMod::reload() {
         config_.cleanup_interval_seconds = next.cleanup_interval_seconds;
         config_.enable_cache_warmup = next.enable_cache_warmup;
         config_.default_group = next.default_group;
+        config_.http_server_token = next.http_server_token;
+        if (httpServer_) {
+            httpServer_->updateToken(config_.http_server_token);
+        }
         return true;
     } catch (const std::exception& e) {
         getSelf().getLogger().error("重载权限配置失败：{}", e.what());
@@ -113,7 +122,9 @@ bool MyMod::reload() {
 bool MyMod::enable() {
     getSelf().getLogger().info("Enabling mod...");
     // Code for enabling the mod goes here.
- 
+    if (httpServer_) {
+        httpServer_->start();
+    }
     if (m_cleanupScheduler) {
         m_cleanupScheduler->start();
     }
@@ -126,6 +137,11 @@ bool MyMod::enable() {
 
 bool MyMod::disable() {
     getSelf().getLogger().info("Disabling mod...");
+
+    // 停止 HTTP 服务器
+    if (httpServer_) {
+        httpServer_->stop();
+    }
 
     // 停止清理调度器
     if (m_cleanupScheduler) {
