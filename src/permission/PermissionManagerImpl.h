@@ -267,7 +267,7 @@ public:
 
     // --- 权限检查功能 ---
     /**
-     * @brief 获取玩家的所有有效权限（包括组权限和默认权限）。
+     * @brief 获取玩家的有效组规则，默认值仅用于无匹配时回退。
      * @param playerUuid 玩家的 UUID。
      * @return 包含编译后的权限规则的向量。
      */
@@ -278,6 +278,13 @@ public:
      * @param permissionNode 要检查的权限节点。
      * @return 如果玩家拥有该权限则返回 true，否则返回 false。
      */
+    PermissionExplanation explainPermission(const std::string& playerUuid, const std::string& permissionNode);
+    PermissionResult lastResult();
+    std::string lastResultMessage();
+    bool configureDefaultGroup(const std::string& groupName, bool always);
+    bool alwaysApplyDefaultGroup();
+    std::vector<GroupDetails> getExplicitPlayerGroups(const std::string& uuid);
+    bool changePlayerGroupExpiry(const std::string& uuid, const std::string& group, ExpiryAction action, long long seconds);
     bool hasPermission(const std::string& playerUuid, const std::string& permissionNode);
     void runPeriodicCleanup();
     std::optional<long long> getPlayerGroupExpirationTime(const std::string& playerUuid, const std::string& groupName);
@@ -313,14 +320,16 @@ private:
     std::shared_ptr<const internal::PlayerPermissionRules> getPlayerPermissionRules(const std::string& playerUuid);
     std::vector<CompiledPermissionRule> compilePermissionsForGroups(
         const std::set<std::string>& relevantGroupNames,
-        std::map<std::string, bool>  effectiveState
+        std::vector<PermissionMatch>* origins = nullptr
     );
     void invalidateGroupDerivedCaches(const std::string& groupName);
     void invalidateGroupDerivedCaches(const std::set<std::string>& affectedGroups);
     void invalidatePlayerCaches(const std::string& playerUuid);
     std::vector<GroupDetails>   getExplicitPlayerGroupsWithPriorities(const std::string& playerUuid);
     std::optional<GroupDetails> getDefaultGroupDetails();
-    void                        refreshDefaultGroupDetails();
+    void refreshDefaultGroupDetails();
+    std::vector<GroupDetails> effectiveGroups(const std::string& uuid, std::string* automatic);
+    bool applyDefault(const std::string& name, std::optional<bool> always);
 
     // 使用 unique_ptr 来管理内部组件的生命周期，确保资源自动释放
     std::unique_ptr<internal::PermissionStorage> m_storage; // 权限存储组件
@@ -329,6 +338,7 @@ private:
     // 仅串行化继承图结构写操作（增删继承/删组），读路径无锁竞争且靠缓存 epoch 防陈旧回填。
     std::mutex m_graphWriteMutex;
 
+    bool                        m_alwaysDefault = false;
     std::string                 m_defaultGroup = "default";
     std::optional<GroupDetails> m_cachedDefaultGroupDetails;
     mutable std::shared_mutex   m_defaultGroupMutex;

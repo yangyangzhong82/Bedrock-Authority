@@ -85,6 +85,33 @@ struct CompiledPermissionRule {
       state(s) {}
 };
 
+enum class PermissionResult {
+    Success, GroupNotFound, GroupAlreadyExists, DefaultGroupInUse, RuleAlreadyExists, RuleNotFound,
+    InvalidRule, CircularInheritance, ParentAlreadyExists, ParentNotFound, PlayerNotInGroup,
+    PermanentMember, InvalidDuration, NoChange, EventCancelled, DatabaseError, ConfigSaveFailed
+};
+
+enum class ExpiryAction { Set, Extend, Reduce };
+enum class PermissionSource { Rule, DefaultValue, Unregistered };
+
+struct PermissionMatch {
+    std::string pattern;
+    bool state;
+    std::string group;
+    int priority;
+    std::vector<std::string> path; // 从玩家所属组到规则来源组
+    std::string reason;
+};
+
+struct PermissionExplanation {
+    bool allowed = false;
+    PermissionSource source = PermissionSource::Unregistered;
+    std::vector<GroupDetails> groups;
+    std::string automaticGroup;
+    std::vector<PermissionMatch> matches; // 第一项为命中规则，后续项为被覆盖的匹配
+    std::string explanation;
+};
+
 // 结构体用于存储权限的定义
 struct PermissionDefinition {
     std::string name;

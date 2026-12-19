@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <charconv>
+#include <fmt/chrono.h>
 #include <fmt/ranges.h>
 #include <limits>
 
@@ -79,8 +81,8 @@ template <class T>
 struct Join {
     T player;
     Group group;
-    float hours = 0;
-    static void bind(auto& o) { (void)o.required("player").required("group").optional("hours"); }
+    std::string duration;
+    static void bind(auto& o) { (void)o.required("player").required("group").optional("duration"); }
 };
 using OnlineJoin = Join<Online>;
 using NamedJoin = Join<std::string>;
@@ -209,9 +211,40 @@ void addPlayerCommand(ll::command::CommandHandle& cmd, std::string_view path, st
     addCommand<Params<std::string>>(cmd, path, chinese, run);
 }
 
+// 无单位时沿用小时，组合时每段必须带单位。
+std::optional<long long> parseDuration(std::string_view input) {
+    if (input.empty()) return 0;
+    double seconds = 0;
+    bool compound = false;
+    while (!input.empty()) {
+        double value = 0;
+        auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value, std::chars_format::fixed);
+        if (error != std::errc{} || !std::isfinite(value) || value < 0) return std::nullopt;
+        input.remove_prefix(end - input.data());
+        if (input.empty()) {
+            if (compound) return std::nullopt;
+            seconds = value * 3600;
+            break;
+        }
+        compound = true;
+        switch (input.front()) {
+        case 'w': seconds += value * 604800; break;
+        case 'd': seconds += value * 86400; break;
+        case 'h': seconds += value * 3600; break;
+        case 'm': seconds += value * 60; break;
+        case 's': seconds += value; break;
+        default: return std::nullopt;
+        }
+        input.remove_prefix(1);
+    }
+    if ((compound && !seconds) || seconds >= static_cast<double>(std::numeric_limits<long long>::max()) || (seconds > 0 && seconds < 1))
+        return std::nullopt;
+    return static_cast<long long>(seconds);
+}
+
 void report(CommandOutput& out, bool success, const std::string& message) {
     if (success) out.success(message);
-    else out.error("操作未完成，请检查目标、现有设置或事件是否被取消。");
+    else out.error(PermissionManager::getInstance().lastResultMessage());
 }
 } // namespace
 
@@ -273,19 +306,19 @@ void RegisterCommands() {
             return;
         }
         out.success(
-            pm.groupExists(defaultGroup) ? fmt::format("当前默认权限组：{}", defaultGroup)
+            pm.groupExists(defaultGroup) ? fmt::format("当前默认权限组：{}（{}）", defaultGroup, pm.alwaysApplyDefaultGroup() ? "常驻" : "无组时回退")
                                          : fmt::format("当前默认权限组：{}（该组尚未创建）", defaultGroup)
         );
     });
     addCommand<GroupArg>(cmd, "group.default", "设置默认权限组", [&](auto&, auto& out, const auto& a) {
-        report(
-            out,
-            MyMod::getInstance().setDefaultGroupConfig(a.group),
-            fmt::format("默认权限组已设置为 {}。", std::string(a.group))
-        );
+        if (!pm.groupExists(a.group)) out.error("指定的默认组不存在。");
+        else if (MyMod::getInstance().setDefaultGroupConfig(a.group))
+            out.success(fmt::format("默认权限组已设置为 {}。", std::string(a.group)));
+        else out.error("保存默认组配置失败，请检查服务端日志。");
     });
     addCommand<NoArgs>(cmd, "group.cleardefault", "清除默认权限组", [&](auto&, auto& out, const auto&) {
-        report(out, MyMod::getInstance().setDefaultGroupConfig(""), "已清除默认权限组。");
+        if (MyMod::getInstance().setDefaultGroupConfig("")) out.success("已清除默认权限组。");
+        else out.error("保存默认组配置失败，请检查服务端日志。");
     });
     addCommand<RegisterNode>(cmd, "node.register", "注册权限节点", [&](auto&, auto& out, const auto& a) {
         bool ok = pm.registerPermission(a.node, a.description, a.defaultValue);
@@ -294,14 +327,29 @@ void RegisterCommands() {
     });
 
     addPlayerCommand<Join>(cmd, "user.add", "加入权限组", [&](auto& out, const auto& a, auto& uuid, auto& name) {
-        double seconds = static_cast<double>(a.hours) * 3600;
-        const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-        if (!std::isfinite(seconds) || seconds < 0 || (seconds > 0 && seconds < 1)
-            || seconds >= static_cast<double>(std::numeric_limits<long long>::max() - now)) {
-            out.error("时长以小时为单位，临时成员至少需要一秒，0 表示永久。");
+        auto seconds = parseDuration(a.duration);
+        if (!seconds) {
+            out.error("请输入小时数或 1d12h30m 等时长，至少一秒，0 表示永久。");
             return;
         }
-        report(out, pm.addPlayerToGroup(uuid, a.group, static_cast<long long>(seconds)), name + " 的入组请求已处理。");
+        report(out, pm.addPlayerToGroup(uuid, a.group, *seconds), name + " 的成员有效期已设置。");
+    });
+    using permission::ExpiryAction;
+    auto adjust = [&](std::string_view path, std::string_view alias, ExpiryAction action) {
+        addPlayerCommand<Join>(cmd, path, alias, [&, action](auto& out, const auto& a, auto& uuid, auto& name) {
+            auto seconds = parseDuration(a.duration);
+            if (!seconds || *seconds <= 0) {
+                out.error("请提供正时长，例如 7d、12h 或 30m。");
+                return;
+            }
+            report(out, pm.changePlayerGroupExpiry(uuid, a.group, action, *seconds),
+                   fmt::format("{} 的有效期已{} {} 秒。", name, action == ExpiryAction::Extend ? "延长" : "缩短", *seconds));
+        });
+    };
+    adjust("user.extend", "续期权限组", ExpiryAction::Extend);
+    adjust("user.reduce", "缩短权限组时间", ExpiryAction::Reduce);
+    addPlayerCommand<Membership>(cmd, "user.permanent", "设为永久成员", [&](auto& out, const auto& a, auto& uuid, auto& name) {
+        report(out, pm.changePlayerGroupExpiry(uuid, a.group, ExpiryAction::Set, 0), name + " 已设为永久成员。");
     });
     addPlayerCommand<Membership>(cmd, "user.remove", "移除权限组", [&](auto& out, const auto& a, auto& uuid, auto& name) {
         report(out, pm.removePlayerFromGroup(uuid, a.group), name + " 的移组请求已处理。");
@@ -320,15 +368,37 @@ void RegisterCommands() {
                                   : fmt::format("{} 生效的权限节点：{}", name, fmt::join(nodes, ", ")));
     });
     addPlayerCommand<Membership>(cmd, "user.expiry", "查看玩家组剩余时间", [&](auto& out, const auto& a, auto& uuid, auto& name) {
-        for (const auto& group : pm.getPlayerGroupsWithPriorities(uuid)) {
+        for (const auto& group : pm.getExplicitPlayerGroups(uuid)) {
             if (group.name != a.group) continue;
+            if (!group.expirationTime) {
+                out.success(fmt::format("{} 是 {} 组的永久成员。", name, group.name));
+                return;
+            }
             auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count();
-            out.success(group.expirationTime
-                ? fmt::format("{} 在 {} 组剩余 {} 秒。", name, group.name, std::max(0LL, *group.expirationTime - now))
-                : fmt::format("{} 是 {} 组的永久成员。", name, group.name));
+            auto left = std::max(0LL, *group.expirationTime - now);
+            auto text = fmt::format("{} 在 {} 组剩余 {}天 {}小时 {}分钟 {}秒", name, group.name,
+                                    left / 86400, left / 3600 % 24, left / 60 % 60, left % 60);
+            std::time_t expiry = *group.expirationTime;
+            std::tm local{};
+            if (localtime_s(&local, &expiry) == 0) text += fmt::format("，到期时间 {:%Y-%m-%d %H:%M:%S}", local);
+            out.success(text);
             return;
         }
-        out.error(name + " 当前不属于该组。");
+        auto groups = pm.getPlayerGroups(uuid);
+        if (std::find(groups.begin(), groups.end(), std::string(a.group)) != groups.end())
+            out.success(name + " 自动应用默认组，没有独立有效期。");
+        else out.error(name + " 当前不属于该组。");
+    });
+    addPlayerCommand<Check>(cmd, "trace", "追踪玩家权限", [&](auto& out, const auto& a, auto& uuid, auto& name) {
+        auto info = pm.explainPermission(uuid, a.node);
+        auto text = fmt::format("{} · {} · {}\n{}", name, std::string(a.node), info.allowed ? "允许" : "拒绝", info.explanation);
+        for (const auto& group : info.groups)
+            text += fmt::format("\n所属组 {}（优先级 {}）{}", group.name, group.priority,
+                                group.name == info.automaticGroup ? " 自动应用" : "");
+        for (const auto& hit : info.matches)
+            text += fmt::format("\n{} [{}] {}{} · {}", fmt::join(hit.path, " → "), hit.priority,
+                                hit.state ? "" : "-", hit.pattern, hit.reason);
+        out.success(text);
     });
     addPlayerCommand<Check>(cmd, "check", "检查玩家权限", [&](auto& out, const auto& a, auto& uuid, auto& name) {
         out.success(fmt::format("{} {} 权限 {}", name, pm.hasPermission(uuid, a.node) ? "拥有" : "没有", std::string(a.node)));

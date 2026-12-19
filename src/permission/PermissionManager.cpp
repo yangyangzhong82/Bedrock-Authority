@@ -324,7 +324,7 @@ PermissionManager::getPlayerGroupExpirationTime(const std::string& playerUuid, c
  * @brief 设置玩家在某个权限组中的身份过期时间。
  * @param playerUuid 玩家的 UUID。
  * @param groupName 组名称。
- * @param durationSeconds 从现在开始的持续时间（秒）。小于或等于 0 的值表示永不过期。
+ * @param durationSeconds 从现在开始的持续时间（秒）。0 表示永久，负数无效。
  * @return 如果设置成功则返回 true，否则返回 false。
  */
 bool PermissionManager::setPlayerGroupExpirationTime(
@@ -379,6 +379,34 @@ std::vector<CompiledPermissionRule> PermissionManager::getAllPermissionsForPlaye
  * @param permissionNode 权限节点。
  * @return 如果玩家拥有该权限则返回 true，否则返回 false。
  */
+PermissionExplanation PermissionManager::explainPermission(const std::string& playerUuid, const std::string& permissionNode) {
+    return m_pimpl->explainPermission(playerUuid, permissionNode);
+}
+
+PermissionResult PermissionManager::lastResult() {
+    return m_pimpl->lastResult();
+}
+
+std::string PermissionManager::lastResultMessage() {
+    return m_pimpl->lastResultMessage();
+}
+
+bool PermissionManager::configureDefaultGroup(const std::string& groupName, bool always) {
+    return m_pimpl->configureDefaultGroup(groupName, always);
+}
+
+bool PermissionManager::alwaysApplyDefaultGroup() {
+    return m_pimpl->alwaysApplyDefaultGroup();
+}
+
+std::vector<GroupDetails> PermissionManager::getExplicitPlayerGroups(const std::string& uuid) {
+    return m_pimpl->getExplicitPlayerGroups(uuid);
+}
+
+bool PermissionManager::changePlayerGroupExpiry(const std::string& uuid, const std::string& group, ExpiryAction action, long long seconds) {
+    return m_pimpl->changePlayerGroupExpiry(uuid, group, action, seconds);
+}
+
 bool PermissionManager::hasPermission(const std::string& playerUuid, const std::string& permissionNode) {
     return m_pimpl->hasPermission(playerUuid, permissionNode);
 }

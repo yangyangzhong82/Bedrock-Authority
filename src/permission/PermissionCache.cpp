@@ -152,7 +152,7 @@ std::string PlayerPermissionRules::exactKey(std::string node) const {
     return node;
 }
 
-std::optional<bool> PlayerPermissionRules::match(const std::string& node) const {
+std::optional<size_t> PlayerPermissionRules::match(const std::string& node) const {
     size_t firstExact = rules.size();
     if (!exactRules.empty()) {
         auto it = exactRules.find(exactKey(node));
@@ -160,9 +160,9 @@ std::optional<bool> PlayerPermissionRules::match(const std::string& node) const 
     }
     for (size_t i : regexRules) {
         if (i >= firstExact) break;
-        if (std::regex_match(node, rules[i].regex)) return rules[i].state;
+        if (std::regex_match(node, rules[i].regex)) return i;
     }
-    if (firstExact < rules.size()) return rules[firstExact].state;
+    if (firstExact < rules.size()) return firstExact;
     return std::nullopt;
 }
 
@@ -441,36 +441,30 @@ void PermissionCache::removeGroupFromInheritance(const std::string& groupName) {
     removeEdges(m_parentToChildren, m_childToParents);
 }
 
-bool PermissionCache::canAddInheritance(const std::string& child, const std::string& parent) const {
-    if (child == parent) return false;
+std::string PermissionCache::inheritanceCycle(const std::string& child, const std::string& parent) const {
     std::shared_lock lock(m_inheritanceMutex);
-    if (auto parents = m_childToParents.find(child);
-        parents != m_childToParents.end() && parents->second.contains(parent)) {
-        return false;
-    }
-
-    std::queue<std::string> q;
-    std::set<std::string>   visited;
-
-    // 新边为 parent -> child，只有 child 已能到达 parent 时才会成环。
-    q.push(child);
-    visited.insert(child);
-
-    while (!q.empty()) {
-        std::string current = q.front();
-        q.pop();
-
-        auto it = m_parentToChildren.find(current);
-        if (it != m_parentToChildren.end()) {
-            for (const auto& neighbor : it->second) {
-                if (neighbor == parent) return false;
-                if (visited.insert(neighbor).second) {
-                    q.push(neighbor);
-                }
+    std::queue<std::string> pending;
+    std::unordered_map<std::string, std::string> via;
+    pending.push(child);
+    via.emplace(child, child);
+    while (!pending.empty()) {
+        auto group = pending.front();
+        pending.pop();
+        if (group == parent) {
+            auto path = child + " → " + parent;
+            while (group != child) {
+                group = via.at(group);
+                path += " → " + group;
             }
+            return path;
+        }
+        auto it = m_parentToChildren.find(group);
+        if (it == m_parentToChildren.end()) continue;
+        for (const auto& next : it->second) {
+            if (via.emplace(next, group).second) pending.push(next);
         }
     }
-    return true;
+    return {};
 }
 
 std::vector<std::string> PermissionCache::getDirectParentGroups(const std::string& groupName) const {

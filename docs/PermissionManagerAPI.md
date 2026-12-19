@@ -58,9 +58,9 @@ auto& pm = BA::permission::PermissionManager::getInstance();
 
 调用 `hasPermission(playerUuid, permissionNode)` 时，按以下顺序判定：
 
-1. **确定玩家有效组**：取玩家所有未过期的显式分组；如果玩家没有任何有效显式分组，则回退到当前配置的默认权限组。
-2. **展开继承并按优先级合并**：收集所有有效组及其全部祖先组，按组 `priority` 从低到高应用规则。同一 `pattern` 下，高优先级组的规则覆盖低优先级组。
-3. **按规则长度匹配（不区分大小写）**：将合并后的规则按 `pattern` 长度从长到短匹配，`*` 匹配任意字符序列。先命中更具体的规则；反向规则（添加时以 `-` 开头）的 `state` 为 `false`。
+1. 根据 `fallback` 或 `always` 计算默认组，再展开有效组的祖先。
+2. 同一节点按英文大小写无关的键合并，组优先级高者生效，同级拒绝优先。同组写入相反规则会替换已存在的规则。
+3. 精确规则优先。通配规则依次比较固定字符数量（多优先）、星号数量（少优先）、状态（拒绝优先）。
 4. **回退节点默认值**：若无任何规则命中，则返回该节点注册时的 `defaultValue`；未注册则返回 `false`。
 
 ---
@@ -82,7 +82,7 @@ auto& pm = BA::permission::PermissionManager::getInstance();
 | 方法 | 说明 |
 | --- | --- |
 | `bool createGroup(const std::string& groupName, const std::string& description = "")` | 创建权限组（默认优先级为 `0`）。若同名组已存在或创建事件被取消，返回 `false`。 |
-| `bool deleteGroup(const std::string& groupName)` | 删除权限组及其关联的权限、继承与成员记录。 |
+| `bool deleteGroup(const std::string& groupName)` | 删除权限组及其关联的权限、继承与成员记录。删除当前默认组前须先取消或替换它。 |
 | `bool groupExists(const std::string& groupName)` | 检查权限组是否存在。 |
 | `std::vector<std::string> getAllGroups()` | 获取所有权限组的名称列表。 |
 | `GroupDetails getGroupDetails(const std::string& groupName)` | 获取权限组详细信息。组不存在时返回的 `isValid` 为 `false`。 |
@@ -130,23 +130,31 @@ auto& pm = BA::permission::PermissionManager::getInstance();
 | 方法 | 说明 |
 | --- | --- |
 | `bool addPlayerToGroup(const std::string& playerUuid, const std::string& groupName)` | 将玩家永久加入权限组（若已在组中，会将到期时间更新为永久）。 |
-| `bool addPlayerToGroup(const std::string& playerUuid, const std::string& groupName, long long durationSeconds)` | 将玩家加入权限组，`durationSeconds > 0` 表示从当前时间起持续的秒数，`<= 0` 表示永久。若已在组中会覆盖原到期时间。 |
+| `bool addPlayerToGroup(const std::string& playerUuid, const std::string& groupName, long long durationSeconds)` | 将玩家加入权限组，`durationSeconds > 0` 表示从当前时间起持续的秒数，`0` 表示永久。若已在组中会覆盖原到期时间。 |
 | `bool removePlayerFromGroup(const std::string& playerUuid, const std::string& groupName)` | 将玩家从权限组移除。 |
-| `std::vector<std::string> getPlayerGroups(const std::string& playerUuid)` | 获取玩家有效权限组名称列表（无显式组时自动包含默认组）。 |
-| `std::vector<std::string> getPlayerGroupIds(const std::string& playerUuid)` | 获取玩家有效权限组 ID 列表（无显式组时自动包含默认组）。 |
-| `std::vector<GroupDetails> getPlayerGroupsWithPriorities(const std::string& playerUuid)` | 获取玩家有效权限组详情，包含 `priority` 和 `expirationTime`（无显式组时自动包含默认组）。 |
+| `std::vector<std::string> getPlayerGroups(const std::string& playerUuid)` | 获取玩家有效权限组名称列表（按配置包含默认组）。 |
+| `std::vector<std::string> getPlayerGroupIds(const std::string& playerUuid)` | 获取玩家有效权限组 ID 列表（按配置包含默认组）。 |
+| `std::vector<GroupDetails> getPlayerGroupsWithPriorities(const std::string& playerUuid)` | 获取玩家有效权限组详情，包含 `priority` 和 `expirationTime`（按配置包含默认组）。 |
 | `std::vector<std::string> getPlayersInGroup(const std::string& groupName)` | 获取显式加入指定权限组的玩家 UUID 列表（不包含仅通过默认组回退的玩家）。 |
 | `size_t addPlayerToGroups(const std::string& playerUuid, const std::vector<std::string>& groupNames)` | 批量将玩家永久加入多个组，返回实际新加入的组数量。**已在组内的成员会保留原有到期时间。** |
 | `size_t removePlayerFromGroups(const std::string& playerUuid, const std::vector<std::string>& groupNames)` | 批量将玩家从多个组移除，返回实际移除的组数量。 |
 | `std::optional<long long> getPlayerGroupExpirationTime(const std::string& playerUuid, const std::string& groupName)` | 获取玩家在指定组的到期时间（Unix 秒时间戳）。永久成员或不在组内时返回 `std::nullopt`。 |
-| `bool setPlayerGroupExpirationTime(const std::string& playerUuid, const std::string& groupName, long long durationSeconds)` | 更新已在组内玩家的到期时间（`<= 0` 表示改为永久）。**不会**自动添加不在组内的玩家，玩家不在组中时返回 `false`。 |
+| `bool setPlayerGroupExpirationTime(const std::string& playerUuid, const std::string& groupName, long long durationSeconds)` | 更新已在组内玩家的到期时间（`0` 表示改为永久）。**不会**自动添加不在组内的玩家，玩家不在组中时返回 `false`。 |
+
+### 成员有效期与默认组
+
+- `configureDefaultGroup(name, always)` 同时设置运行时默认组和模式。`alwaysApplyDefaultGroup()` 查询常驻状态。原有 `setDefaultGroup(name)` 保留当前模式。
+- `getExplicitPlayerGroups(uuid)` 仅返回有效显式组。`getPlayersInGroup(name)` 排除已过期记录。
+- `changePlayerGroupExpiry(uuid, group, action, seconds)` 返回 `bool`。`ExpiryAction::Extend` 和 `Reduce` 调整未过期临时成员的到期时间，秒数必须为正，缩短后至少保留一秒。`Set` 从现在重算，0 转为永久。负时长无效。重复设置相同到期时间返回 `false`。
+- 在同一线程的单项写操作后立即读取 `lastResult()` 获取 `PermissionResult`，或用 `lastResultMessage()` 获取中文反馈。例如 `EventCancelled`、`RuleAlreadyExists`、`DefaultGroupInUse`、`PlayerNotInGroup`。批量接口仍以返回的数量为准。
 
 ### 权限检查与过期清理
 
 | 方法 | 说明 |
 | --- | --- |
+| `PermissionExplanation explainPermission(const std::string& playerUuid, const std::string& permissionNode)` | 与 `hasPermission` 共用规则快照和匹配器。`allowed` 是最终结果，`source` 为 `PermissionSource::Rule`、`DefaultValue` 或 `Unregistered`。`groups`、`automaticGroup` 表示有效组及自动应用组，`explanation` 是判定摘要。`matches` 首项是生效规则，其余为被覆盖的匹配。每项包含 `pattern`、`state`、`group`、`priority`、`path`（一条最短继承路径）和 `reason`。无规则命中时列表为空。 |
 | `bool hasPermission(const std::string& playerUuid, const std::string& permissionNode)` | 检查玩家是否拥有目标权限节点。请传入正向节点名（如 `"myplugin.fly"`），不要带 `-` 前缀。 |
-| `std::vector<CompiledPermissionRule> getAllPermissionsForPlayer(const std::string& playerUuid)` | 获取玩家最终生效的已编译权限规则列表（按 `pattern` 长度降序排列）。 |
+| `std::vector<CompiledPermissionRule> getAllPermissionsForPlayer(const std::string& playerUuid)` | 获取玩家最终生效的已编译权限规则列表（按判定顺序，节点默认值不再混入规则列表）。 |
 | `void runPeriodicCleanup()` | 立即执行一次过期成员清理，删除已到期的成员记录并发布离组事件。 |
 
 ---

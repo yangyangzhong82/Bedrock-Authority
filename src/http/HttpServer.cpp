@@ -184,6 +184,30 @@ void HttpServer::sendErrorResponse(httplib::Response& resp, const std::string& m
     sendJsonResponse(resp, payload.dump(), statusCode);
 }
 
+void HttpServer::sendPermissionError(httplib::Response& resp, const std::string& prefix) const {
+    using R = permission::PermissionResult;
+    int status;
+    switch (mPermissionManager.lastResult()) {
+    case R::GroupNotFound:
+    case R::RuleNotFound:
+    case R::ParentNotFound:
+    case R::PlayerNotInGroup:
+        status = 404;
+        break;
+    case R::InvalidRule:
+    case R::InvalidDuration:
+        status = 400;
+        break;
+    case R::DatabaseError:
+        status = 500;
+        break;
+    default:
+        status = 409;
+        break;
+    }
+    sendErrorResponse(resp, prefix + mPermissionManager.lastResultMessage(), status);
+}
+
 void HttpServer::scheduleSoftEnumRefresh() const {
     try {
         ll::thread::ServerThreadExecutor::getDefault().execute([]() { BA::Command::RefreshSoftEnums(); });
@@ -522,6 +546,7 @@ void HttpServer::setupRoutes() {
 
         json data = {
             {"defaultGroup", defaultGroup},
+            {"defaultGroupMode", mPermissionManager.alwaysApplyDefaultGroup() ? "always" : "fallback"},
             {"dbType",       mConfig.db_type},
             {"serverTime",   now},
             {"stats",
@@ -573,23 +598,22 @@ void HttpServer::setupRoutes() {
                                                                               : "";
 
         if (!mPermissionManager.createGroup(name, description)) {
-            sendErrorResponse(resp, "创建失败：权限组可能已存在或操作被事件取消", 409);
+            sendPermissionError(resp);
             return;
         }
 
-        if (body.contains("priority") && body["priority"].is_number_integer()) {
-            mPermissionManager.setGroupPriority(name, body["priority"].get<int>());
-        }
+        json warnings = json::array();
+        if (body.contains("priority") && body["priority"].is_number_integer()
+            && !mPermissionManager.setGroupPriority(name, body["priority"].get<int>()))
+            warnings.push_back("优先级设置失败，" + mPermissionManager.lastResultMessage());
         if (body.contains("parents") && body["parents"].is_array()) {
             for (const auto& parent : body["parents"]) {
-                if (parent.is_string()) {
-                    mPermissionManager.addGroupInheritance(name, parent.get<std::string>());
-                }
+                if (parent.is_string() && !mPermissionManager.addGroupInheritance(name, parent.get<std::string>()))
+                    warnings.push_back(parent.get<std::string>() + " 继承失败，" + mPermissionManager.lastResultMessage());
             }
         }
-
         scheduleSoftEnumRefresh();
-        sendJsonResponse(resp, json({{"message", "权限组已创建"}, {"groupName", name}}).dump(), 201);
+        sendJsonResponse(resp, json({{"message", "权限组已创建"}, {"groupName", name}, {"warnings", warnings}}).dump(), 201);
     });
 
     // 4. 单个权限组详情
@@ -662,16 +686,14 @@ void HttpServer::setupRoutes() {
             return;
         }
 
-        bool ok = true;
-        if (body.contains("description") && body["description"].is_string()) {
-            ok = ok && mPermissionManager.updateGroupDescription(groupName, body["description"].get<std::string>());
+        bool savedDescription = body.contains("description") && body["description"].is_string();
+        if (savedDescription && !mPermissionManager.updateGroupDescription(groupName, body["description"].get<std::string>())) {
+            sendPermissionError(resp, "描述保存失败，");
+            return;
         }
-        if (body.contains("priority") && body["priority"].is_number_integer()) {
-            ok = ok && mPermissionManager.setGroupPriority(groupName, body["priority"].get<int>());
-        }
-
-        if (!ok) {
-            sendErrorResponse(resp, "更新权限组属性失败（可能被事件取消）", 409);
+        if (body.contains("priority") && body["priority"].is_number_integer()
+            && !mPermissionManager.setGroupPriority(groupName, body["priority"].get<int>())) {
+            sendPermissionError(resp, savedDescription ? "描述已保存，优先级更新失败，" : "优先级更新失败，");
             return;
         }
         sendJsonResponse(resp, json({{"message", "权限组设置已保存"}}).dump(), 200);
@@ -681,7 +703,7 @@ void HttpServer::setupRoutes() {
     svr.Delete(R"(/api/groups/([^/]+))", [this](const httplib::Request& req, httplib::Response& resp) {
         const std::string groupName = decodePathParam(req.matches[1].str());
         if (!mPermissionManager.deleteGroup(groupName)) {
-            sendErrorResponse(resp, "删除失败：权限组不存在或操作被事件取消", 404);
+            sendPermissionError(resp);
             return;
         }
         scheduleSoftEnumRefresh();
@@ -723,7 +745,7 @@ void HttpServer::setupRoutes() {
 
         size_t added = mPermissionManager.addPermissionsToGroup(groupName, rules);
         if (added == 0) {
-            sendErrorResponse(resp, "规则已存在或被事件拦截，未新增任何规则", 409);
+            sendPermissionError(resp);
             return;
         }
         sendJsonResponse(resp, json({{"message", "权限规则已添加"}, {"added", added}}).dump(), 200);
@@ -763,7 +785,7 @@ void HttpServer::setupRoutes() {
 
         size_t removed = mPermissionManager.removePermissionsFromGroup(groupName, rules);
         if (removed == 0) {
-            sendErrorResponse(resp, "规则不存在或移除被事件拦截", 404);
+            sendPermissionError(resp);
             return;
         }
         sendJsonResponse(resp, json({{"message", "权限规则已移除"}, {"removed", removed}}).dump(), 200);
@@ -779,7 +801,7 @@ void HttpServer::setupRoutes() {
         }
         const std::string parent = trimCopy(body["parent"].get<std::string>());
         if (!mPermissionManager.addGroupInheritance(groupName, parent)) {
-            sendErrorResponse(resp, "添加继承失败：可能形成循环继承、已继承或组不存在", 409);
+            sendPermissionError(resp);
             return;
         }
         sendJsonResponse(resp, json({{"message", "继承关系已添加"}}).dump(), 200);
@@ -789,7 +811,7 @@ void HttpServer::setupRoutes() {
         const std::string groupName  = decodePathParam(req.matches[1].str());
         const std::string parentName = decodePathParam(req.matches[2].str());
         if (!mPermissionManager.removeGroupInheritance(groupName, parentName)) {
-            sendErrorResponse(resp, "移除继承关系失败", 404);
+            sendPermissionError(resp);
             return;
         }
         sendJsonResponse(resp, json({{"message", "继承关系已移除"}}).dump(), 200);
@@ -803,8 +825,17 @@ void HttpServer::setupRoutes() {
             return;
         }
         const std::string groupName = trimCopy(body["groupName"].get<std::string>());
-        if (!MyMod::getInstance().setDefaultGroupConfig(groupName)) {
-            sendErrorResponse(resp, "设置默认权限组失败：请确认该权限组已存在", 400);
+        const auto mode = body.contains("mode") && body["mode"].is_string() ? body["mode"].get<std::string>() : "";
+        if (!mode.empty() && mode != "always" && mode != "fallback") {
+            sendErrorResponse(resp, "模式必须为 always 或 fallback", 400);
+            return;
+        }
+        if (!groupName.empty() && !permission::PermissionManager::getInstance().groupExists(groupName)) {
+            sendErrorResponse(resp, "目标默认组不存在", 404);
+            return;
+        }
+        if (!MyMod::getInstance().setDefaultGroupConfig(groupName, mode)) {
+            sendErrorResponse(resp, "保存默认组配置失败，请检查服务端日志", 500);
             return;
         }
         sendJsonResponse(
@@ -860,7 +891,7 @@ void HttpServer::setupRoutes() {
                                                                                  : false;
 
         if (!mPermissionManager.registerPermission(name, desc, defaultVal)) {
-            sendErrorResponse(resp, "注册权限节点失败", 500);
+            sendPermissionError(resp);
             return;
         }
         scheduleSoftEnumRefresh();
@@ -873,15 +904,6 @@ void HttpServer::setupRoutes() {
         const std::string defaultGroup = mPermissionManager.getDefaultGroup();
         const auto        now          = currentUnixSeconds();
 
-        std::unordered_map<std::string, std::unordered_set<std::string>> explicitGroups;
-        for (const auto& groupName : mPermissionManager.getAllGroups()) {
-            for (const auto& uuid : mPermissionManager.getPlayersInGroup(groupName)) {
-                auto expiry = mPermissionManager.getPlayerGroupExpirationTime(uuid, groupName);
-                if (expiry && *expiry <= now) continue;
-                explicitGroups[uuid].insert(groupName);
-            }
-        }
-
         json list = json::array();
         for (const auto& player : collectKnownPlayers()) {
             if (!query.empty()) {
@@ -891,7 +913,8 @@ void HttpServer::setupRoutes() {
             }
 
             auto        groups = mPermissionManager.getPlayerGroupsWithPriorities(player.uuid);
-            const auto& expSet = explicitGroups[player.uuid];
+            std::unordered_set<std::string> expSet;
+            for (const auto& entry : mPermissionManager.getExplicitPlayerGroups(player.uuid)) expSet.insert(entry.name);
 
             json groupsJson = json::array();
             for (const auto& g : groups) {
@@ -937,17 +960,7 @@ void HttpServer::setupRoutes() {
         const auto         now          = currentUnixSeconds();
 
         std::unordered_set<std::string> explicitGroups;
-        for (const auto& groupName : mPermissionManager.getAllGroups()) {
-            for (const auto& memberUuid : mPermissionManager.getPlayersInGroup(groupName)) {
-                if (memberUuid == uuid) {
-                    auto expiry = mPermissionManager.getPlayerGroupExpirationTime(uuid, groupName);
-                    if (!expiry || *expiry > now) {
-                        explicitGroups.insert(groupName);
-                    }
-                    break;
-                }
-            }
-        }
+        for (const auto& entry : mPermissionManager.getExplicitPlayerGroups(uuid)) explicitGroups.insert(entry.name);
 
         json groupsJson = json::array();
         for (const auto& g : mPermissionManager.getPlayerGroupsWithPriorities(uuid)) {
@@ -1007,7 +1020,10 @@ void HttpServer::setupRoutes() {
         if (body.contains("durationSeconds") && body["durationSeconds"].is_number_integer()) {
             durationSeconds = body["durationSeconds"].get<long long>();
         }
-        if (durationSeconds < 0) durationSeconds = 0;
+        if (durationSeconds < 0 || (body.contains("durationSeconds") && !body["durationSeconds"].is_number_integer())) {
+            sendErrorResponse(resp, "时长必须是非负整数秒", 400);
+            return;
+        }
 
         const auto now = currentUnixSeconds();
         if (durationSeconds > std::numeric_limits<long long>::max() - now) {
@@ -1016,7 +1032,7 @@ void HttpServer::setupRoutes() {
         }
 
         if (!mPermissionManager.addPlayerToGroup(resolved->uuid, groupName, durationSeconds)) {
-            sendErrorResponse(resp, "添加玩家到权限组失败：请检查组是否存在或事件是否被取消", 409);
+            sendPermissionError(resp);
             return;
         }
 
@@ -1053,13 +1069,23 @@ void HttpServer::setupRoutes() {
             }
 
             long long durationSeconds = body["durationSeconds"].get<long long>();
-            if (durationSeconds < 0) durationSeconds = 0;
-
-            if (!mPermissionManager.setPlayerGroupExpirationTime(resolved->uuid, groupName, durationSeconds)) {
-                sendErrorResponse(resp, "更新过期时间失败：该玩家可能不在目标权限组中", 404);
+            using permission::ExpiryAction;
+            auto action = ExpiryAction::Set;
+            if (body.contains("action")) {
+                if (body["action"] == "extend") action = ExpiryAction::Extend;
+                else if (body["action"] == "reduce") action = ExpiryAction::Reduce;
+                else if (body["action"] != "set") {
+                    sendErrorResponse(resp, "不支持的有效期操作", 400);
+                    return;
+                }
+            }
+            if (!mPermissionManager.changePlayerGroupExpiry(resolved->uuid, groupName, action, durationSeconds)) {
+                sendPermissionError(resp);
                 return;
             }
-            sendJsonResponse(resp, json({{"message", durationSeconds > 0 ? "已更新有效期" : "已设为永久成员"}}).dump(), 200);
+            const char* message = action == ExpiryAction::Extend ? "已延长有效期" :
+                action == ExpiryAction::Reduce ? "已缩短有效期" : durationSeconds ? "已重新设置有效期" : "已设为永久成员";
+            sendJsonResponse(resp, json({{"message", message}}).dump(), 200);
         }
     );
 
@@ -1076,7 +1102,7 @@ void HttpServer::setupRoutes() {
             }
 
             if (!mPermissionManager.removePlayerFromGroup(resolved->uuid, groupName)) {
-                sendErrorResponse(resp, "移出权限组失败：玩家不在该组中或操作被事件取消", 404);
+                sendPermissionError(resp);
                 return;
             }
             sendJsonResponse(resp, json({{"message", "已将玩家移出权限组"}}).dump(), 200);
@@ -1098,48 +1124,25 @@ void HttpServer::setupRoutes() {
             return;
         }
 
-        const bool allowed = mPermissionManager.hasPermission(resolved->uuid, nodeArg);
-        const auto rules   = mPermissionManager.getAllPermissionsForPlayer(resolved->uuid);
-
-        std::optional<permission::CompiledPermissionRule> matchedRule;
-        for (const auto& rule : rules) {
-            if (std::regex_match(nodeArg, rule.regex)) {
-                matchedRule = rule;
-                break;
-            }
+        const auto info = mPermissionManager.explainPermission(resolved->uuid, nodeArg);
+        json groups = json::array(), matches = json::array();
+        for (const auto& g : info.groups)
+            groups.push_back({{"name", g.name}, {"priority", g.priority}, {"automatic", info.automaticGroup == g.name}});
+        for (const auto& m : info.matches) {
+            matches.push_back({
+                {"pattern", m.pattern}, {"state", m.state}, {"rule", m.state ? m.pattern : "-" + m.pattern},
+                {"group", m.group}, {"priority", m.priority}, {"path", m.path}, {"reason", m.reason}
+            });
         }
-
-        json groupsJson = json::array();
-        for (const auto& g : mPermissionManager.getPlayerGroupsWithPriorities(resolved->uuid)) {
-            groupsJson.push_back({{"name", g.name}, {"priority", g.priority}});
-        }
-
+        using permission::PermissionSource;
         json data = {
-            {"allowed", allowed},
-            {"node",    nodeArg},
-            {"player",
-             {
-                 {"uuid",   resolved->uuid},
-                 {"name",   resolved->name},
-                 {"online", resolved->online},
-                 {"groups", groupsJson},
-             }},
+            {"allowed", info.allowed}, {"node", nodeArg}, {"explanation", info.explanation},
+            {"reasonType", info.source == PermissionSource::Rule ? "rule" :
+                info.source == PermissionSource::DefaultValue ? "default" : "unregistered"},
+            {"matchedRule", matches.empty() ? json(nullptr) : matches.front()},
+            {"matches", matches},
+            {"player", {{"uuid", resolved->uuid}, {"name", resolved->name}, {"online", resolved->online}, {"groups", groups}}}
         };
-
-        if (matchedRule) {
-            data["reasonType"]  = "rule";
-            data["matchedRule"] = serializeRule(*matchedRule);
-            data["explanation"] = matchedRule->state ? ("命中允许规则 \"" + matchedRule->pattern + "\"")
-                                                     : ("命中拒绝规则 \"-" + matchedRule->pattern + "\"");
-        } else {
-            const bool registered = mPermissionManager.permissionExists(nodeArg);
-            data["reasonType"]    = registered ? "default" : "unregistered";
-            data["matchedRule"]   = nullptr;
-            data["explanation"]   = registered
-                                        ? (allowed ? "未命中组规则，回退至节点注册默认值（允许）"
-                                                   : "未命中组规则，回退至节点注册默认值（拒绝）")
-                                        : "未命中任何规则且节点未注册，默认拒绝";
-        }
 
         sendJsonResponse(resp, data.dump(), 200);
     });

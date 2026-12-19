@@ -234,18 +234,10 @@ public:
      */
     std::optional<long long> fetchPlayerGroupExpirationTime(const std::string& playerUuid, const std::string& groupId);
 
-    /**
-     * @brief 更新玩家在特定用户组中的过期时间戳。
-     * @param playerUuid 玩家UUID。
-     * @param groupId 用户组ID。
-     * @param expiryTimestamp 新的过期时间戳。std::nullopt 表示永不过期。
-     * @return 如果更新成功，则返回 true；否则返回 false。
-     */
-    bool updatePlayerGroupExpirationTime(
-        const std::string&              playerUuid,
-        const std::string&              groupId,
-        const std::optional<long long>& expiryTimestamp
-    );
+    // 对有效的显式成员执行时长调整。
+    PermissionResult changeExpiry(const std::string& uuid, const std::string& groupId, ExpiryAction action, long long seconds);
+    PermissionResult changeRule(const std::string& groupId, const std::string& rule, bool adding);
+
         /**
          * @brief 获取玩家所属的用户组及其详细信息。
          * @param playerUuid 玩家UUID。

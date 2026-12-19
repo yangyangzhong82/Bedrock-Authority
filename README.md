@@ -11,12 +11,12 @@
 - **灵活的权限规则**：支持通配符（`*`）、反向拒绝（`-`）、不区分大小写匹配，以及权限节点默认值。
 - **权限组与继承**：支持多层级权限组继承，并自动拦截循环继承。
 - **优先级覆盖**：同一玩家属于多个组时，高优先级组覆盖低优先级组；同一节点匹配多条规则时，更具体的规则优先。
-- **默认权限组**：未加入任何组的玩家（含临时组过期后）自动使用默认组权限，无需为每个玩家写库。
-- **临时授权**：支持给玩家设置有时限的权限组，到期立即失效，并由后台定时清理过期记录。
+- **默认权限组**：支持无组时回退或对所有玩家常驻生效，无需为每个玩家写库。
+- **临时授权**：支持临时入组、续期、缩短和转为永久，到期立即失效，并由后台定时清理过期记录。
 - **多数据库后端**：内置 SQLite（开箱即用），也支持 MySQL 和 PostgreSQL。
 - **内存缓存与热重载**：权限查询走内存缓存，修改后同步失效；支持游戏内 `/ba reload` 热重载缓存与运行时配置。
 - **双语命令与细粒度授权**：支持英文与中文两套命令写法，每条管理命令都有独立的权限节点。
-- **网页管理面板**：内置开箱即用的可视化管理页面，支持权限组、继承、优先级、玩家临时授权、节点库一键授权与实时权限检测，并支持访问令牌保护。
+- **网页管理面板**：内置开箱即用的可视化管理页面，支持权限组、继承、优先级、玩家临时授权、可折叠节点树、快捷授权与规则来源追踪，并支持访问令牌保护。
 - **开发者 API**：提供 C++ 接口、事件总线钩子，以及基于 LegacyRemoteCall 的脚本 API。
 
 ## 安装
@@ -57,7 +57,7 @@ lip install github.com/yangyangzhong82/Bedrock-Authority
 /ba check Steve myplugin.fly
 ```
 
-完整规则讲解和全部 20 条中英文命令见 [使用手册 (USAGE.md)](USAGE.md)。
+完整规则讲解和完整中英文命令见 [使用手册 (USAGE.md)](USAGE.md)。
 
 ## 配置说明
 
@@ -86,7 +86,8 @@ lip install github.com/yangyangzhong82/Bedrock-Authority
     "enable_cache_warmup": true,
     "cache_worker_threads": 4,
     "cleanup_interval_seconds": 60,
-    "default_group": "default"
+    "default_group": "default",
+    "default_group_mode": "fallback"
 }
 ```
 
@@ -100,6 +101,7 @@ lip install github.com/yangyangzhong82/Bedrock-Authority
 | `postgresql_host` / `postgresql_port` / `postgresql_user` / `postgresql_password` / `postgresql_db` | string / int | `127.0.0.1` / `5432` / `postgres` / `""` / `ba` | 否（需重启） | `db_type` 为 `"postgresql"` 时的连接参数。 |
 | `enable_cache_warmup` | bool | `true` | 是 | 启动或重载时是否预热缓存，加快首次权限查询。 |
 | `cleanup_interval_seconds` | int | `60` | 是（须 `> 0`） | 后台清理已过期临时成员记录的时间间隔（秒）。 |
+| `default_group_mode` | string | `"fallback"` | 是 | `fallback` 在没有有效显式组时应用默认组，`always` 对所有玩家应用默认组。 |
 | `default_group` | string | `"default"` | 是 | 默认权限组名称。非空且组不存在时启动会自动创建；留空 `""` 表示禁用默认组。 |
 | `http_server_enabled` | bool | `true` | 否（需重启） | 是否启用内置网页管理面板。 |
 | `http_server_host` | string | `"127.0.0.1"` | 否（需重启） | 网页管理监听地址；默认仅本机访问，如需公网或局域网访问可改为 `"0.0.0.0"` 并配置 `http_server_token`。 |

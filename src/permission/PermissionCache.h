@@ -3,6 +3,7 @@
 #include "permission/PermissionData.h"
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -17,7 +18,12 @@ namespace internal {
 class PlayerPermissionRules {
 public:
     explicit PlayerPermissionRules(std::vector<CompiledPermissionRule> compiled);
-    std::optional<bool> match(const std::string& node) const;
+    std::optional<size_t> match(const std::string& node) const;
+
+    std::vector<GroupDetails> groups;
+    std::string automaticGroup;
+    std::vector<PermissionMatch> origins;
+    std::map<std::string, std::string> via;
 
     const std::vector<CompiledPermissionRule> rules;
 
@@ -101,7 +107,7 @@ public:
     void                     addInheritance(const std::string& child, const std::string& parent);
     void                     removeInheritance(const std::string& child, const std::string& parent);
     void                     removeGroupFromInheritance(const std::string& groupName);
-    bool                     canAddInheritance(const std::string& child, const std::string& parent) const;
+    std::string              inheritanceCycle(const std::string& child, const std::string& parent) const;
     std::vector<std::string> getDirectParentGroups(const std::string& groupName) const;
     std::set<std::string>    getAllAncestorGroups(const std::string& groupName) const;
     std::set<std::string>    getChildGroupsRecursive(const std::string& groupName) const;

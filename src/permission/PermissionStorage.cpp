@@ -1,4 +1,7 @@
 #include "permission/PermissionStorage.h"
+#include "permission/PermissionKey.h"
+#include <limits>
+#include <chrono>
 #include "db/IDatabase.h"
 #include "ll/api/io/Logger.h"
 #include "ll/api/mod/NativeMod.h"
@@ -26,9 +29,11 @@ bool PermissionStorage::ensureTables() {
     auto& logger = ::ll::mod::NativeMod::current()->getLogger();
     logger.debug("存储: 正在确保数据库表存在...");
 
+    bool tablesReady = true;
     auto executeAndLog = [&](const std::string& sql, const std::string& description) {
         if (!m_db) return false;
         bool success = m_db->execute(sql);
+        if (!success && sql.starts_with("CREATE TABLE")) tablesReady = false;
         logger.debug(
             "存储: 对于 '{}', 执行 SQL: '{}'. 结果: {}",
             description,
@@ -154,6 +159,10 @@ bool PermissionStorage::ensureTables() {
         "在 player_groups.expiry_timestamp 上创建索引"
     );
 
+    if (!tablesReady) return false;
+    // 兼容补列时字段已存在的情况，确认必要字段可读。
+    m_db->queryChecked("SELECT description, default_value FROM permissions WHERE 1=0", {});
+    m_db->queryChecked("SELECT expiry_timestamp FROM player_groups WHERE 1=0", {});
     logger.debug("存储: 表格确保完成。");
     return true;
 }
@@ -168,13 +177,25 @@ bool PermissionStorage::ensureTables() {
  */
 bool PermissionStorage::upsertPermission(const std::string& name, const std::string& description, bool defaultValue) {
     if (!m_db) return false;
+    db::IDatabase::Transaction transaction(*m_db);
+    if (!transaction) return false;
     std::string defaultValueStr = defaultValue ? "1" : "0";
+    bool exists;
+    try {
+        exists = !m_db->queryChecked("SELECT 1 FROM permissions WHERE LOWER(name) = ?", {name}).empty();
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+    if (exists) {
+        return m_db->executePrepared("UPDATE permissions SET description = ?, default_value = ? WHERE LOWER(name) = ?",
+                                     {description, defaultValueStr, name}) && transaction.commit();
+    }
     std::string insertSql = m_db->getInsertOrIgnoreSql("permissions", "name, description, default_value", "?, ?, ?", "name");
     if (!m_db->executePrepared(insertSql, {name, description, defaultValueStr})) {
         return false;
     }
     std::string updateSql = "UPDATE permissions SET description = ?, default_value = ? WHERE name = ?;";
-    return m_db->executePrepared(updateSql, {description, defaultValueStr, name});
+    return m_db->executePrepared(updateSql, {description, defaultValueStr, name}) && transaction.commit();
 }
 
 /**
@@ -251,7 +272,9 @@ std::unordered_map<std::string, bool> PermissionStorage::fetchAllPermissionDefau
     for (const auto& row : rows) {
         if (row.size() >= 2 && !row[0].empty() && !row[1].empty()) {
             try {
-                defaults[row[0]] = (std::stoi(row[1]) != 0);
+                bool value = std::stoi(row[1]) != 0;
+                auto [it, inserted] = defaults.emplace(permissionKey(row[0]), value);
+                if (!inserted) it->second = it->second && value;
             } catch (const std::exception& e) {
                 ::ll::mod::NativeMod::current()->getLogger().warn(
                     "权限存储: 无法将权限 '{}' 的默认值 '{}' 转换为整数: {}",
@@ -422,6 +445,32 @@ std::string PermissionStorage::fetchGroupDescription(const std::string& groupNam
  * @param permissionRule 权限规则。
  * @return 如果添加成功，则返回 true；否则返回 false。
  */
+PermissionResult PermissionStorage::changeRule(const std::string& groupId, const std::string& rule, bool adding) {
+    using R = PermissionResult;
+    db::IDatabase::Transaction transaction(*m_db);
+    if (!transaction) return R::DatabaseError;
+    const auto opposite = rule.starts_with('-') ? rule.substr(1) : "-" + rule;
+    bool exists = false, conflict = false;
+    try {
+        for (auto& row : m_db->queryChecked(
+                 "SELECT permission_rule FROM group_permissions WHERE group_id = ? AND LOWER(permission_rule) IN (?, ?)",
+                 {groupId, rule, opposite})) {
+            auto key = permissionKey(row[0]);
+            exists |= key == rule;
+            conflict |= key == opposite;
+        }
+    } catch (const std::exception&) {
+        return R::DatabaseError;
+    }
+    if (adding && exists && !conflict) return R::RuleAlreadyExists;
+    if (!adding && !exists) return R::RuleNotFound;
+    if (!m_db->executePrepared(
+            "DELETE FROM group_permissions WHERE group_id = ? AND LOWER(permission_rule) = ?",
+            {groupId, adding ? opposite : rule})) return R::DatabaseError;
+    if (adding && !exists && !addPermissionToGroup(groupId, rule)) return R::DatabaseError;
+    return transaction.commit() ? R::Success : R::DatabaseError;
+}
+
 bool PermissionStorage::addPermissionToGroup(const std::string& groupId, const std::string& permissionRule) {
     if (!m_db) return false;
     std::string insertSql = m_db->getInsertOrIgnoreSql(
@@ -618,8 +667,11 @@ std::vector<GroupDetails> PermissionStorage::fetchPlayerGroupsWithDetails(const 
 std::vector<std::string> PermissionStorage::fetchPlayersInGroup(const std::string& groupId) {
     if (!m_db) return {};
     std::vector<std::string> players;
-    std::string         sql  = "SELECT player_uuid FROM player_groups WHERE group_id = ?;";
-    auto           rows = m_db->queryPrepared(sql, {groupId});
+    auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count();
+    auto rows = m_db->queryPrepared(
+        "SELECT player_uuid FROM player_groups WHERE group_id = ? AND (expiry_timestamp IS NULL OR expiry_timestamp > ?)",
+        {groupId, std::to_string(now)}
+    );
     for (auto& row : rows)
         if (!row.empty()) players.push_back(row[0]);
     return players;
@@ -858,23 +910,38 @@ PermissionStorage::fetchPlayerGroupExpirationTime(const std::string& playerUuid,
         return std::nullopt; // 错误情况
     }
 }
-/**
- * @brief 更新玩家在特定用户组中的过期时间戳。
- * @param playerUuid 玩家UUID。
- * @param groupId 用户组ID。
- * @param expiryTimestamp 新的过期时间戳。std::nullopt 表示永不过期。
- * @return 如果更新成功，则返回 true；否则返回 false。
- */
-bool PermissionStorage::updatePlayerGroupExpirationTime(
-    const std::string&              playerUuid,
-    const std::string&              groupId,
-    const std::optional<long long>& expiryTimestamp
+PermissionResult PermissionStorage::changeExpiry(
+    const std::string& uuid, const std::string& groupId, ExpiryAction action, long long seconds
 ) {
-    if (!m_db) return false;
-    std::optional<std::string> expiry;
-    if (expiryTimestamp) expiry = std::to_string(*expiryTimestamp);
-    std::string sql = "UPDATE player_groups SET expiry_timestamp = ? WHERE player_uuid = ? AND group_id = ?;";
-    return m_db->executePrepared(sql, {expiry, playerUuid, groupId});
+    using R = PermissionResult;
+    if (seconds < 0 || (action != ExpiryAction::Set && !seconds)) return R::InvalidDuration;
+    db::IDatabase::Transaction transaction(*m_db);
+    if (!transaction) return R::DatabaseError;
+    try {
+        auto sql = std::string("SELECT expiry_timestamp FROM player_groups WHERE player_uuid = ? AND group_id = ?");
+        if (m_db->getType() != db::DatabaseType::SQLite) sql += " FOR UPDATE";
+        auto rows = m_db->queryChecked(sql, {uuid, groupId});
+        if (rows.empty()) return R::PlayerNotInGroup;
+        auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()).time_since_epoch().count();
+        const bool permanent = rows[0][0].empty();
+        const long long old = permanent ? 0 : std::stoll(rows[0][0]);
+        if (!permanent && old <= now) return R::PlayerNotInGroup;
+        if (action != ExpiryAction::Set && permanent) return R::PermanentMember;
+        long long base = action == ExpiryAction::Set ? now : old;
+        if (action == ExpiryAction::Reduce) {
+            if (seconds >= old - now) return R::InvalidDuration;
+            seconds = -seconds;
+        } else if (seconds > std::numeric_limits<long long>::max() - base) return R::InvalidDuration;
+        long long next = seconds ? base + seconds : 0;
+        if (next == old) return R::NoChange;
+        std::optional<std::string> expiry;
+        if (next) expiry = std::to_string(next);
+        if (!m_db->executeChanged("UPDATE player_groups SET expiry_timestamp = ? WHERE player_uuid = ? AND group_id = ?",
+                                  {expiry, uuid, groupId})) return R::DatabaseError;
+        return transaction.commit() ? R::Success : R::DatabaseError;
+    } catch (const std::exception&) {
+        return R::DatabaseError;
+    }
 }
 } // namespace internal
 } // namespace permission

@@ -147,23 +147,23 @@
                                     <button class="btn btn-primary" id="addRuleBtn">添加规则</button>
                                 </div>
                                 <div class="helper-tip">
-                                    提示：<code>*</code> 可匹配任意后缀；选择“拒绝”会自动添加 <code>-</code> 前缀。同时命中多条规则时，更具体的规则优先生效。
+                                    提示：<code>*</code> 可匹配任意后缀；选择“拒绝”会自动添加 <code>-</code> 前缀。同组添加相反规则会替换原规则。点击目录可查看下级节点。
                                 </div>
 
                                 <div class="section-block">
                                     <div class="section-head">
                                         <h3>本组直接配置的规则 <span class="count-pill" id="directRuleCount">0</span></h3>
-                                        <input type="search" class="mini-search" id="groupRuleFilter" placeholder="筛选规则...">
+                                        <input type="search" class="mini-search" id="groupRuleFilter" placeholder="搜索两棵树的节点或描述">
                                     </div>
-                                    <div id="directRulesList" class="rule-list"></div>
+                                    <div id="directRulesList" class="node-tree"></div>
                                 </div>
 
                                 <div class="section-block">
                                     <div class="section-head">
                                         <h3>最终生效规则预览（含继承） <span class="count-pill" id="effectiveRuleCount">0</span></h3>
-                                        <span class="muted-note">按匹配优先级从上到下排序</span>
+                                        <span class="muted-note">目录按节点名排列，判定顺序见权限检测</span>
                                     </div>
-                                    <div id="effectiveRulesList" class="rule-chips"></div>
+                                    <div id="effectiveRulesList" class="node-tree"></div>
                                 </div>
                             </div>
 
@@ -183,12 +183,12 @@
                                             <option value="86400">1 天</option>
                                             <option value="604800">7 天</option>
                                             <option value="2592000">30 天</option>
-                                            <option value="custom">自定义小时...</option>
+                                            <option value="custom">自定义时长…</option>
                                         </select>
                                     </div>
                                     <div class="field hidden" id="addMemberCustomHoursWrap">
-                                        <label for="addMemberCustomHours">小时数</label>
-                                        <input type="number" id="addMemberCustomHours" min="0.01" step="0.5" value="24">
+                                        <label for="addMemberCustomHours">时长（纯数字为小时）</label>
+                                        <input type="text" id="addMemberCustomHours" placeholder="例如 1d12h30m" value="24">
                                     </div>
                                     <div class="field action-field">
                                         <button class="btn btn-primary" id="addMemberBtn">加入本组</button>
@@ -229,6 +229,14 @@
 
                             <!-- 子页签：基础设置 -->
                             <div class="tab-panel" data-group-panel="settings">
+                                <div class="field hidden" id="defaultModeSection">
+                                    <label for="defaultModeSelect">默认组应用方式</label>
+                                    <select id="defaultModeSelect">
+                                        <option value="fallback">回退 · 只有无有效显式组的玩家使用</option>
+                                        <option value="always">常驻 · 所有玩家都应用该组</option>
+                                    </select>
+                                    <button class="btn btn-subtle btn-sm" type="button" id="saveDefaultMode">保存默认组模式</button>
+                                </div>
                                 <form id="groupSettingsForm" class="settings-form">
                                     <div class="field">
                                         <label for="editGroupDesc">权限组描述</label>
@@ -312,12 +320,12 @@
                                             <option value="86400">1 天</option>
                                             <option value="604800">7 天</option>
                                             <option value="2592000">30 天</option>
-                                            <option value="custom">自定义小时...</option>
+                                            <option value="custom">自定义时长…</option>
                                         </select>
                                     </div>
                                     <div class="field hidden" id="assignCustomHoursWrap">
-                                        <label for="assignCustomHours">小时数</label>
-                                        <input type="number" id="assignCustomHours" min="0.01" step="0.5" value="24">
+                                        <label for="assignCustomHours">时长（纯数字为小时）</label>
+                                        <input type="text" id="assignCustomHours" placeholder="例如 1d12h30m" value="24">
                                     </div>
                                     <div class="field action-field">
                                         <button class="btn btn-primary" id="assignGroupBtn">加入组</button>
@@ -331,10 +339,10 @@
 
                             <div class="section-block">
                                 <div class="section-head">
-                                    <h3>当前生效的所有权限规则 <span class="count-pill" id="playerEffectivePermCount">0</span></h3>
-                                    <input type="search" class="mini-search" id="playerPermFilter" placeholder="筛选节点...">
+                                    <h3>生效的组规则（含继承） <span class="count-pill" id="playerEffectivePermCount">0</span></h3>
+                                    <input type="search" class="mini-search" id="playerPermFilter" placeholder="按节点或描述搜索">
                                 </div>
-                                <div id="playerEffectivePermsList" class="rule-chips"></div>
+                                <div id="playerEffectivePermsList" class="node-tree"></div>
                             </div>
                         </div>
                     </div>
@@ -354,9 +362,9 @@
                         </div>
                     </div>
                     <div class="list-hint">
-                        <span>这里展示所有已注册的权限节点及其默认值；你可以直接点击右侧按钮一键授予或拒绝给上方选中的权限组。</span>
+                        <span>展开目录查看节点。默认值仅在没有规则命中时生效。授予或拒绝会替换目标组中同名的相反规则。</span>
                     </div>
-                    <div id="permCatalogContainer" class="catalog-container"></div>
+                    <div id="permCatalogContainer" class="catalog-container node-tree"></div>
                 </div>
             </section>
 
@@ -386,8 +394,8 @@
                     <div class="rules-guide">
                         <h3>权限判定顺序速查</h3>
                         <ol>
-                            <li><strong>先按权限组优先级合并</strong>：收集玩家直接加入的组和继承的父组，优先级数字越大越覆盖低优先级组的同名规则。</li>
-                            <li><strong>再按规则具体程度匹配</strong>：更长、更具体的规则优先于通配符（例如 <code>-shop.admin</code> 优先于 <code>shop.*</code>）。</li>
+                            <li><strong>先按权限组优先级合并</strong>：收集玩家直接加入的组和继承的父组，同名规则按组优先级决定，同级拒绝优先。</li>
+                            <li><strong>再按规则具体程度匹配</strong>：精确匹配优先，再按固定字符多、星号少、拒绝优先的顺序匹配（例如 <code>-shop.admin</code> 优先于 <code>shop.*</code>）。</li>
                             <li><strong>最后回退默认值</strong>：没有任何规则命中时，使用节点注册时的默认值；未注册节点默认拒绝。</li>
                         </ol>
                     </div>
@@ -460,6 +468,23 @@
         </div>
     </div>
 
+    <div id="deleteDefaultModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteDefaultTitle">
+        <div class="modal-card">
+            <div class="modal-header"><h3 id="deleteDefaultTitle">删除当前默认组</h3></div>
+            <form id="deleteDefaultForm" class="modal-body">
+                <p id="deleteDefaultInfo"></p>
+                <div class="field">
+                    <label for="replacementGroup">删除前先调整默认组</label>
+                    <select id="replacementGroup"></select>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-ghost" data-close-modal="deleteDefaultModal">取消</button>
+                    <button type="submit" class="btn btn-danger-ghost">保存并删除原组</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- 弹窗：修改成员有效期 -->
     <div id="expiryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="expiryModalTitle">
         <div class="modal-card">
@@ -470,19 +495,27 @@
             <form id="expiryForm" class="modal-body">
                 <p class="muted-note" id="expiryTargetDesc"></p>
                 <div class="field">
-                    <label for="expiryPresetSelect">新的有效期（从现在重新计算）</label>
+                    <label for="expiryAction">操作方式</label>
+                    <select id="expiryAction">
+                        <option value="extend">续期 · 在原到期时间上增加</option>
+                        <option value="reduce">缩短 · 从原到期时间扣除</option>
+                        <option value="set">重设 · 从现在起算或转为永久</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="expiryPresetSelect">时长</label>
                     <select id="expiryPresetSelect">
                         <option value="0">永久</option>
                         <option value="3600">1 小时</option>
                         <option value="86400">1 天</option>
                         <option value="604800">7 天</option>
                         <option value="2592000">30 天</option>
-                        <option value="custom">自定义小时...</option>
+                        <option value="custom">自定义时长…</option>
                     </select>
                 </div>
                 <div class="field hidden" id="expiryCustomHoursWrap">
-                    <label for="expiryCustomHours">小时数</label>
-                    <input type="number" id="expiryCustomHours" min="0.01" step="0.5" value="24">
+                    <label for="expiryCustomHours">时长（纯数字为小时）</label>
+                    <input type="text" id="expiryCustomHours" placeholder="例如 1d12h30m" value="24">
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-ghost" data-close-modal="expiryModal">取消</button>

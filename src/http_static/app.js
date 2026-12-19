@@ -146,14 +146,20 @@
         if (presetValue !== "custom") {
             return Number(presetValue) || 0;
         }
-        const hours = Number(customHoursValue);
-        if (!Number.isFinite(hours) || hours <= 0) {
-            throw new Error("请输入大于 0 的自定义小时数");
+        const raw = customHoursValue.trim();
+        const units = { w: 604800, d: 86400, h: 3600, m: 60, s: 1 };
+        let total = 0;
+        if (/^(?:\d+\.?\d*|\.\d+)$/.test(raw)) total = Number(raw) * 3600;
+        else {
+            const parts = /(\d+\.?\d*|\.\d+)([wdhms])/y;
+            while (parts.lastIndex < raw.length) {
+                const part = parts.exec(raw);
+                if (!part) throw new Error("请填写小时数或 1d12h30m 等时长");
+                total += Number(part[1]) * units[part[2]];
+            }
         }
-        const seconds = Math.round(hours * 3600);
-        if (seconds < 1) {
-            throw new Error("临时时长至少需要 1 秒");
-        }
+        const seconds = Math.floor(total);
+        if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error("时长至少一秒且不能超出范围");
         return seconds;
     }
 
@@ -358,6 +364,8 @@
         $("detailGroupDefaultBadge").classList.toggle("hidden", !detail.isDefault);
         $("toggleDefaultGroupBtn").textContent = detail.isDefault ? "取消默认组" : "设为默认组";
 
+        $("defaultModeSection").classList.toggle("hidden", !detail.isDefault);
+        $("defaultModeSelect").value = state.overview.defaultGroupMode || "fallback";
         $("editGroupDesc").value = detail.description || "";
         $("editGroupPriority").value = detail.priority ?? 0;
 
@@ -366,56 +374,92 @@
         renderGroupInheritance(detail);
     }
 
-    function renderGroupRules(detail) {
-        const direct = detail.directPermissions || [];
-        const effective = detail.effectivePermissions || [];
-        const filter = $("groupRuleFilter").value.trim().toLowerCase();
+    // 目录只用于浏览，授权、移除始终使用叶子的完整节点名。
+    function renderNodeTree(id, items, keyword, empty, scope) {
+        const container = $(id);
+        const catalog = id === "permCatalogContainer";
+        const direct = id === "directRulesList";
+        const player = id === "playerEffectivePermsList";
+        const query = keyword.trim().toLowerCase();
+        if (container.dataset.scope !== scope) {
+            container.dataset.scope = scope;
+            container.savedBranches = new Set();
+        } else if (!container.dataset.search) {
+            container.savedBranches = new Set(Array.from(container.querySelectorAll("details[open]"), d => d.dataset.branch));
+        }
+        container.dataset.search = query;
+        const root = { children: new Map(), leaves: [], count: 0 };
+        for (const item of items) {
+            const name = item.pattern ?? item.name;
+            const allow = item.state ?? item.defaultValue;
+            const desc = item.description || state.permissionMap.get(name.toLowerCase())?.description || "";
+            const rule = (allow ? "" : "-") + name;
+            if (query && !rule.toLowerCase().includes(query) && !desc.toLowerCase().includes(query)) continue;
+            const parts = name.split(".");
+            let branch = root;
+            branch.count++;
+            for (const part of parts.slice(0, -1)) {
+                const key = part.toLowerCase();
+                if (!branch.children.has(key)) {
+                    branch.children.set(key, { label: part, children: new Map(), leaves: [], count: 0, denied: 0 });
+                }
+                branch = branch.children.get(key);
+                branch.count++;
+                if (!allow) branch.denied++;
+            }
+            branch.leaves.push({ name, allow, desc, rule });
+        }
+        if (!root.count) {
+            container.innerHTML = `<div class="empty-inline">${items.length ? "没有匹配的节点或描述" : empty}</div>`;
+            return;
+        }
+        const leaf = ({ name, allow, desc, rule }) => {
+            const node = escapeHtml(name);
+            let actions = "";
+            if (direct) {
+                actions = `<button type="button" class="btn btn-danger-ghost btn-xs" data-remove-rule="${escapeHtml(rule)}">移除</button>`;
+            } else if (catalog && state.groups.length) {
+                actions = `<button type="button" class="btn btn-allow-soft btn-xs" data-quick-rule="${node}">授予</button>
+                    <button type="button" class="btn btn-deny-soft btn-xs" data-quick-rule="-${node}">拒绝</button>`;
+            } else if (player && !name.includes("*")) {
+                actions = `<button type="button" class="btn btn-subtle btn-xs" data-trace="${node}">查看来源</button>`;
+            }
+            return `<div class="tree-leaf">
+                <span class="rule-state-tag ${allow ? "allow" : "deny"}">${catalog ? "默认" : ""}${allow ? "允许" : "拒绝"}</span>
+                <div class="tree-node"><code>${node}</code>${desc ? `<small>${escapeHtml(desc)}</small>` : ""}</div>
+                <div class="catalog-actions">${actions}</div></div>`;
+        };
+        const draw = (branch, prefix) => {
+            const rows = branch.leaves.sort((a, b) => a.name.localeCompare(b.name)).map(leaf).join("");
+            const folders = Array.from(branch.children.entries()).sort(([a], [b]) => a.localeCompare(b));
+            return rows + folders.map(([key, child]) => {
+                const path = prefix + key + ".";
+                const open = query || container.savedBranches.has(path);
+                return `<details data-branch="${escapeHtml(path)}" ${open ? "open" : ""}>
+                    <summary><code>${escapeHtml(child.label || "(空段)")}</code>
+                        <span class="count-pill">${child.count}</span>
+                        ${!catalog && child.denied ? `<small>拒绝 ${child.denied}</small>` : ""}
+                    </summary><div class="tree-children">${draw(child, path)}</div>
+                </details>`;
+            }).join("");
+        };
+        container.innerHTML = `<div class="tree-toolbar">
+            <span>${query ? "匹配 " : ""}${root.count} 个节点</span>
+            ${root.children.size ? `<button class="btn btn-subtle btn-xs" type="button" data-expand="yes">全部展开</button>
+            <button class="btn btn-subtle btn-xs" type="button" data-expand="no">全部收起</button>` : ""}
+            </div><div class="tree-body">${draw(root, "")}</div>`;
+    }
 
+    function renderGroupRules(detail) {
+        const direct = (detail.directPermissions || []).map(rule => ({
+            pattern: rule.startsWith("-") ? rule.slice(1) : rule, state: !rule.startsWith("-")
+        }));
+        const effective = detail.effectivePermissions || [];
+        const filter = $("groupRuleFilter").value;
         $("directRuleCount").textContent = direct.length;
         $("effectiveRuleCount").textContent = effective.length;
-
-        const filteredDirect = direct.filter((r) => !filter || r.toLowerCase().includes(filter));
-        const directEl = $("directRulesList");
-
-        if (filteredDirect.length === 0) {
-            directEl.innerHTML = `<div class="empty-inline">${
-                direct.length === 0 ? "本组尚未配置直接规则，可在上方输入权限节点添加。" : "没有符合筛选条件的规则"
-            }</div>`;
-        } else {
-            directEl.innerHTML = filteredDirect
-                .map((rule) => {
-                    const isDeny = rule.startsWith("-");
-                    const base = isDeny ? rule.slice(1) : rule;
-                    const meta = state.permissionMap.get(base.toLowerCase());
-                    return `
-                        <div class="rule-row ${isDeny ? "is-deny" : "is-allow"}">
-                            <div class="rule-left">
-                                <span class="rule-state-tag ${isDeny ? "deny" : "allow"}">${isDeny ? "拒绝" : "允许"}</span>
-                                <span class="rule-code">${escapeHtml(base)}</span>
-                                ${meta?.description ? `<span class="rule-desc">${escapeHtml(meta.description)}</span>` : ""}
-                            </div>
-                            <button type="button" class="btn btn-danger-ghost btn-xs" data-remove-rule="${escapeHtml(rule)}">移除</button>
-                        </div>
-                    `;
-                })
-                .join("");
-        }
-
-        const effectiveEl = $("effectiveRulesList");
-        if (effective.length === 0) {
-            effectiveEl.innerHTML = `<div class="empty-inline">当前没有生效规则（含继承）</div>`;
-        } else {
-            effectiveEl.innerHTML = effective
-                .map(
-                    (r) => `
-                        <span class="rule-chip ${r.state ? "allow" : "deny"}" title="${r.state ? "允许" : "拒绝"}">
-                            <span>${r.state ? "✓" : "✕"}</span>
-                            <span>${escapeHtml(r.pattern)}</span>
-                        </span>
-                    `
-                )
-                .join("");
-        }
+        renderNodeTree("directRulesList", direct, filter, "本组还没有直接配置规则。", detail.name);
+        renderNodeTree("effectiveRulesList", effective, filter, "暂无生效规则。", detail.name);
     }
 
     function renderGroupMembers(detail) {
@@ -648,98 +692,14 @@
     }
 
     function renderPlayerEffectivePerms(detail) {
-        const all = detail.effectivePermissions || [];
-        const filter = $("playerPermFilter").value.trim().toLowerCase();
-        const filtered = all.filter((r) => !filter || r.pattern.toLowerCase().includes(filter));
-        $("playerEffectivePermCount").textContent = all.length;
-
-        const container = $("playerEffectivePermsList");
-        if (filtered.length === 0) {
-            container.innerHTML = `<div class="empty-inline">${
-                all.length === 0 ? "该玩家当前没有生效的组权限规则" : "没有匹配的权限规则"
-            }</div>`;
-            return;
-        }
-
-        container.innerHTML = filtered
-            .map(
-                (r) => `
-                    <span class="rule-chip ${r.state ? "allow" : "deny"}">
-                        <span>${r.state ? "✓" : "✕"}</span>
-                        <span>${escapeHtml(r.pattern)}</span>
-                    </span>
-                `
-            )
-            .join("");
+        const rules = detail.effectivePermissions || [];
+        $("playerEffectivePermCount").textContent = rules.length;
+        renderNodeTree("playerEffectivePermsList", rules, $("playerPermFilter").value, "暂无生效的组规则。", detail.uuid);
     }
 
-    /* ---------------- 视图 3：权限节点库 ---------------- */
-
     function renderPermissionCatalog() {
-        const container = $("permCatalogContainer");
-        const keyword = $("permCatalogSearch").value.trim().toLowerCase();
-        const filtered = state.permissions.filter((p) => {
-            if (!keyword) return true;
-            return (
-                p.name.toLowerCase().includes(keyword) ||
-                (p.description || "").toLowerCase().includes(keyword)
-            );
-        });
-
-        if (filtered.length === 0) {
-            container.innerHTML = `<div class="empty-inline">${
-                state.permissions.length === 0 ? "暂无已注册权限节点，点击右上角注册第一个节点。" : "没有匹配的权限节点"
-            }</div>`;
-            return;
-        }
-
-        const buckets = new Map();
-        for (const p of filtered) {
-            const ns = p.name.includes(".") ? p.name.split(".")[0] : "通用";
-            if (!buckets.has(ns)) buckets.set(ns, []);
-            buckets.get(ns).push(p);
-        }
-
-        const hasTargetGroup = state.groups.length > 0;
-        container.innerHTML = Array.from(buckets.entries())
-            .map(
-                ([ns, items]) => `
-                    <div class="namespace-card">
-                        <div class="namespace-head">
-                            <span>${escapeHtml(ns)}</span>
-                            <span class="count-pill">${items.length}</span>
-                        </div>
-                        <div class="catalog-table">
-                            ${items
-                                .map(
-                                    (p) => `
-                                        <div class="catalog-row">
-                                            <div class="catalog-main">
-                                                <div class="catalog-node">${escapeHtml(p.name)}</div>
-                                                <div class="catalog-desc">${escapeHtml(p.description || "无说明")}</div>
-                                            </div>
-                                            <div class="catalog-actions">
-                                                <span class="badge ${p.defaultValue ? "badge-online" : "badge-offline"}">
-                                                    默认：${p.defaultValue ? "允许" : "拒绝"}
-                                                </span>
-                                                ${
-                                                    hasTargetGroup
-                                                        ? `
-                                                            <button type="button" class="btn btn-allow-soft btn-xs" data-quick-rule="${escapeHtml(p.name)}">授予目标组</button>
-                                                            <button type="button" class="btn btn-deny-soft btn-xs" data-quick-rule="-${escapeHtml(p.name)}">拒绝目标组</button>
-                                                          `
-                                                        : ""
-                                                }
-                                            </div>
-                                        </div>
-                                    `
-                                )
-                                .join("")}
-                        </div>
-                    </div>
-                `
-            )
-            .join("");
+        renderNodeTree("permCatalogContainer", state.permissions, $("permCatalogSearch").value,
+            "暂无已注册权限节点，可在右上角注册。", "catalog");
     }
 
     /* ---------------- 视图 4：权限检测 ---------------- */
@@ -752,7 +712,7 @@
         const playerName = res.player?.name || res.player?.uuid || "-";
         const groupsText =
             (res.player?.groups || []).length > 0
-                ? res.player.groups.map((g) => `${g.name} (优先级 ${g.priority})`).join("，")
+                ? res.player.groups.map((g) => `${g.name} (优先级 ${g.priority}${g.automatic ? " · 自动应用" : ""})`).join("，")
                 : "无所属组";
 
         card.innerHTML = `
@@ -765,12 +725,32 @@
                 <div><strong>所属权限组：</strong>${escapeHtml(groupsText)}</div>
                 <div><strong>判定依据：</strong>${escapeHtml(res.explanation || "-")}</div>
             </div>
+            ${(res.matches || []).map((hit, i) => `
+                <div class="trace-row ${i === 0 ? "trace-winner" : ""}">
+                    <span class="rule-state-tag ${hit.state ? "allow" : "deny"}">${i === 0 ? "生效" : "未采用"} · ${hit.state ? "允许" : "拒绝"}</span>
+                    <div class="tree-node"><code>${escapeHtml(hit.rule)}</code>
+                        <small>${escapeHtml(hit.path.join(" → "))} · 优先级 ${hit.priority}</small></div>
+                    <span>${escapeHtml(hit.reason)}</span>
+                </div>`).join("")}
         `;
     }
 
     /* ---------------- 事件绑定 ---------------- */
 
     function bindEvents() {
+        document.querySelectorAll(".node-tree").forEach(tree => {
+            tree.addEventListener("click", e => {
+                const toggle = e.target.closest("[data-expand]");
+                if (toggle) tree.querySelectorAll("details").forEach(d => d.open = toggle.dataset.expand === "yes");
+                const trace = e.target.closest("[data-trace]");
+                if (trace && state.selectedPlayerDetail) {
+                    $("checkPlayerInput").value = state.selectedPlayerDetail.uuid;
+                    $("checkNodeInput").value = trace.dataset.trace;
+                    switchView("check");
+                    $("checkPermForm").requestSubmit();
+                }
+            });
+        });
         // 侧边导航
         document.querySelectorAll(".nav-item").forEach((btn) => {
             btn.addEventListener("click", () => switchView(btn.dataset.view));
@@ -866,13 +846,14 @@
             const priority = Number($("newGroupPriority").value) || 0;
             const parent = $("newGroupParent").value;
             try {
-                await api("/api/groups", {
+                const created = await api("/api/groups", {
                     method: "POST",
                     body: { name, description, priority, parents: parent ? [parent] : [] },
                 });
                 closeModal("createGroupModal");
                 state.selectedGroupName = name;
-                showToast(`权限组 "${name}" 已创建`, "success");
+                if (created.warnings?.length) showToast("组已创建，但部分设置失败。" + created.warnings.join(" "), "error");
+                else showToast(`权限组 "${name}" 已创建`, "success");
                 await refreshAll();
             } catch (err) {
                 showToast(err.message, "error");
@@ -896,10 +877,45 @@
             }
         });
 
+        $("saveDefaultMode").addEventListener("click", async () => {
+            try {
+                const mode = $("defaultModeSelect").value;
+                await api("/api/settings/default-group", { method: "PUT", body: { groupName: state.selectedGroupDetail.name, mode } });
+                showToast("已保存默认组应用方式", "success");
+                await refreshAll();
+            } catch (err) { showToast(err.message, "error"); }
+        });
+
+        $("deleteDefaultForm").addEventListener("submit", async e => {
+            e.preventDefault();
+            const name = $("deleteDefaultForm").dataset.group;
+            let changed = false;
+            try {
+                await api("/api/settings/default-group", { method: "PUT", body: { groupName: $("replacementGroup").value } });
+                changed = true;
+                await api("/api/groups/" + encodeURIComponent(name), { method: "DELETE" });
+                state.selectedGroupName = null;
+                showToast("已删除原默认组 " + name, "success");
+            } catch (err) {
+                showToast((changed ? "默认组已更新，原组未删除。" : "") + err.message, "error");
+            }
+            closeModal("deleteDefaultModal");
+            await refreshAll();
+        });
+
         // 删除权限组
         $("deleteGroupBtn").addEventListener("click", async () => {
             const detail = state.selectedGroupDetail;
             if (!detail) return;
+            if (detail.isDefault) {
+                $("deleteDefaultForm").dataset.group = detail.name;
+                $("deleteDefaultInfo").textContent = `将移除 ${detail.name} 的直接规则、继承关系及成员绑定。${detail.memberCount ?? detail.members.length} 名显式成员受影响。`;
+                $("replacementGroup").innerHTML = '<option value="">清除默认组设置</option>' + state.groups
+                    .filter(g => g.name !== detail.name)
+                    .map(g => `<option value="${escapeHtml(g.name)}">改用 ${escapeHtml(g.name)}</option>`).join("");
+                openModal("deleteDefaultModal");
+                return;
+            }
             if (!confirm(`确定删除权限组 "${detail.name}" 吗？该组的所有直接规则、继承关系和成员绑定都将被移除。`)) {
                 return;
             }
@@ -1183,6 +1199,12 @@
 
         // 修改有效期弹窗
         bindDurationToggle("expiryPresetSelect", "expiryCustomHoursWrap");
+        $("expiryAction").addEventListener("change", () => {
+            const reset = $("expiryAction").value === "set";
+            const preset = $("expiryPresetSelect");
+            preset.options[0].disabled = !reset;
+            if (!reset && preset.value === "0") preset.value = "86400";
+        });
         $("expiryForm").addEventListener("submit", async (e) => {
             e.preventDefault();
             if (!state.expiryTarget) return;
@@ -1194,7 +1216,7 @@
                 const { uuid, groupName } = state.expiryTarget;
                 const res = await api(
                     `/api/players/${encodeURIComponent(uuid)}/groups/${encodeURIComponent(groupName)}/expiry`,
-                    { method: "PUT", body: { durationSeconds } }
+                    { method: "PUT", body: { durationSeconds, action: $("expiryAction").value } }
                 );
                 closeModal("expiryModal");
                 showToast(res.message || "有效期已更新", "success");
@@ -1256,6 +1278,7 @@
             const player = $("checkPlayerInput").value.trim();
             const node = $("checkNodeInput").value.trim();
             if (!player || !node) return;
+            $("checkResultCard").classList.add("hidden");
             try {
                 const res = await api(
                     `/api/check?player=${encodeURIComponent(player)}&node=${encodeURIComponent(node)}`
@@ -1270,7 +1293,13 @@
     function openExpiryModal(uuid, playerName, groupName) {
         state.expiryTarget = { uuid, groupName };
         $("expiryTargetDesc").textContent = `玩家：${playerName} · 权限组：${groupName}`;
-        $("expiryPresetSelect").value = "0";
+        const isTemp = state.selectedGroupDetail?.name === groupName
+            && state.selectedGroupDetail.members.some(m => m.uuid === uuid && m.expirationTime)
+            || state.selectedPlayerDetail?.uuid === uuid
+            && state.selectedPlayerDetail.groups.some(g => g.name === groupName && g.expirationTime);
+        $("expiryAction").value = isTemp ? "extend" : "set";
+        $("expiryPresetSelect").value = "86400";
+        $("expiryAction").dispatchEvent(new Event("change"));
         $("expiryCustomHoursWrap").classList.add("hidden");
         openModal("expiryModal");
     }

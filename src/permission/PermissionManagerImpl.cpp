@@ -11,6 +11,9 @@
 #include <algorithm>                          // 包含算法库
 #include <functional>                         // 包含函数对象库
 #include <mutex>
+#include <limits>
+#include <queue>
+#include "permission/PermissionKey.h"
 #include <ll/api/event/EventBus.h>            // 包含事件总线
 
 
@@ -21,6 +24,22 @@ namespace permission {
 using namespace std;
 
 namespace {
+using R = PermissionResult;
+thread_local R result = R::Success;
+thread_local std::string cyclePath;
+bool finish(R value) {
+    result = value;
+    return value == R::Success;
+}
+
+auto specificity(const string& pattern) {
+    const auto stars = std::count(pattern.begin(), pattern.end(), '*');
+    auto fixed = std::count_if(pattern.begin(), pattern.end(), [](unsigned char c) {
+        return c != '*' && (c & 0xc0) != 0x80; // UTF-8 固定字符数
+    });
+    return std::tuple{stars == 0, fixed, -stars};
+}
+
 template <class E, class... Args>
 bool allowChange(Args&... args) {
     E before(args...);
@@ -33,6 +52,30 @@ void publishChange(const Args&... args) {
     ll::event::EventBus::getInstance().publish(E(args...));
 }
 } // namespace
+
+PermissionResult PermissionManager::PermissionManagerImpl::lastResult() { return result; }
+
+std::string PermissionManager::PermissionManagerImpl::lastResultMessage() {
+    switch (result) {
+    case R::Success: return "操作成功。";
+    case R::GroupNotFound: return "指定的权限组不存在。";
+    case R::GroupAlreadyExists: return "已存在同名权限组。";
+    case R::DefaultGroupInUse: return "请先清除默认组或指定其他默认组，再删除该组。";
+    case R::RuleAlreadyExists: return "本组已直接配置该规则。";
+    case R::RuleNotFound: return "本组没有这条直接规则，继承规则请从来源组修改。";
+    case R::InvalidRule: return "请输入有效的权限节点，拒绝规则只需一个减号。";
+    case R::CircularInheritance: return "循环继承，" + cyclePath;
+    case R::ParentAlreadyExists: return "该组已直接继承指定父组。";
+    case R::ParentNotFound: return "没有这条直接继承关系。";
+    case R::PlayerNotInGroup: return "玩家没有该组的有效显式成员记录。";
+    case R::PermanentMember: return "永久成员没有可增减的剩余时间，请先设置时长。";
+    case R::InvalidDuration: return "时长无效或超出范围，缩短后须保留至少一秒。";
+    case R::NoChange: return "有效期未发生变化。";
+    case R::EventCancelled: return "操作被事件监听器取消。";
+    case R::DatabaseError: return "数据库操作失败，请查看服务端日志。";
+    default: return "保存配置失败。";
+    }
+}
 
 // --- 辅助函数：通配符转正则表达式（从原始类中移出） ---
 /**
@@ -98,7 +141,7 @@ bool PermissionManager::PermissionManagerImpl::init(db::IDatabase* db, bool enab
         m_cache   = make_unique<internal::PermissionCache>();
 
         // 确保数据库表存在
-        m_storage->ensureTables();
+        if (!m_storage->ensureTables()) throw std::runtime_error("无法创建必要的权限表");
 
         // 继承图和默认权限均为权威内存索引，即使关闭预热也需全量加载。
         reloadCache(enableWarmup);
@@ -202,55 +245,46 @@ std::string PermissionManager::PermissionManagerImpl::getCachedGroupId(const std
 std::vector<CompiledPermissionRule>
 PermissionManager::PermissionManagerImpl::compilePermissionsForGroups(
     const std::set<std::string>& relevantGroupNames,
-    std::map<std::string, bool>  effectiveState
+    std::vector<PermissionMatch>* origins
 ) {
-    if (!relevantGroupNames.empty()) {
-        auto                      relevantGroupsMap = m_storage->fetchGroupDetailsByNames(relevantGroupNames);
-        std::vector<GroupDetails> relevantGroups;
-        std::vector<std::string>  relevantGroupIds;
-        relevantGroups.reserve(relevantGroupsMap.size());
-        relevantGroupIds.reserve(relevantGroupsMap.size());
-
-        for (const auto& name : relevantGroupNames) {
-            auto it = relevantGroupsMap.find(name);
-            if (it != relevantGroupsMap.end()) {
-                relevantGroups.push_back(it->second);
-                relevantGroupIds.push_back(it->second.id);
-            }
-        }
-
-        std::sort(relevantGroups.begin(), relevantGroups.end(), [](const auto& a, const auto& b) {
-            return a.priority < b.priority;
-        });
-
-        auto allDirectPermissions = m_storage->fetchDirectPermissionsOfGroups(relevantGroupIds);
-        for (const auto& group : relevantGroups) {
-            auto it = allDirectPermissions.find(group.id);
-            if (it != allDirectPermissions.end()) {
-                for (const auto& rule : it->second) {
-                    bool        isNegated = rule.starts_with("-");
-                    std::string baseName  = isNegated ? rule.substr(1) : rule;
-                    if (baseName.empty()) continue;
-                    effectiveState[baseName] = !isNegated;
-                }
-            }
+    auto groups = m_storage->fetchGroupDetailsByNames(relevantGroupNames);
+    vector<string> ids;
+    for (const auto& [_, group] : groups) ids.push_back(group.id);
+    auto direct = m_storage->fetchDirectPermissionsOfGroups(ids);
+    map<string, vector<PermissionMatch>> candidates;
+    for (const auto& [name, group] : groups) {
+        for (const auto& rule : direct[group.id]) {
+            bool deny = rule.starts_with('-');
+            auto key = internal::permissionKey(deny ? rule.substr(1) : rule);
+            if (!key.empty()) candidates[key].push_back({key, !deny, name, group.priority});
         }
     }
 
-    std::vector<CompiledPermissionRule> finalPerms;
-    finalPerms.reserve(effectiveState.size());
-    for (const auto& [pattern, state] : effectiveState) {
+    vector<CompiledPermissionRule> finalPerms;
+    for (auto& [pattern, sources] : candidates) {
+        std::sort(sources.begin(), sources.end(), [](const auto& a, const auto& b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            if (a.state != b.state) return !a.state;
+            return a.group < b.group;
+        });
         try {
-            finalPerms.emplace_back(pattern, wildcardToRegex(pattern), state);
+            finalPerms.emplace_back(pattern, wildcardToRegex(pattern), sources.front().state);
         } catch (const std::regex_error& e) {
             ::ll::mod::NativeMod::current()->getLogger().error("权限模式 '{}' 无效: {}", pattern, e.what());
         }
     }
-
     std::sort(finalPerms.begin(), finalPerms.end(), [](const auto& a, const auto& b) {
-        return a.pattern.length() > b.pattern.length();
+        auto sa = specificity(a.pattern), sb = specificity(b.pattern);
+        if (sa != sb) return sa > sb;
+        if (a.state != b.state) return !a.state;
+        return a.pattern < b.pattern;
     });
-
+    if (origins) {
+        for (auto& rule : finalPerms) {
+            auto& sources = candidates.at(rule.pattern);
+            for (auto& source : sources) origins->push_back(std::move(source));
+        }
+    }
     return finalPerms;
 }
 
@@ -286,12 +320,14 @@ bool PermissionManager::PermissionManagerImpl::registerPermission(
     bool               defaultValue
 ) {
     std::lock_guard lock(m_graphWriteMutex);
-    if (m_storage->upsertPermission(name, description, defaultValue)) {
-        m_cache->storePermissionDefault(name, defaultValue);
+    auto key = internal::permissionKey(name);
+    if (key.empty() || key.starts_with('-')) return finish(R::InvalidRule);
+    if (m_storage->upsertPermission(key, description, defaultValue)) {
+        m_cache->storePermissionDefault(key, defaultValue);
         m_cache->invalidateAllPlayerPermissions();
-        return true;
+        return finish(R::Success);
     }
-    return false;
+    return finish(R::DatabaseError);
 }
 
 /**
@@ -300,7 +336,7 @@ bool PermissionManager::PermissionManagerImpl::registerPermission(
  * @return 如果权限存在则返回 true，否则返回 false。
  */
 bool PermissionManager::PermissionManagerImpl::permissionExists(const std::string& name) {
-    return m_storage->permissionExists(name);
+    return m_cache->findPermissionDefault(internal::permissionKey(name)).has_value();
 }
 
 /**
@@ -327,11 +363,12 @@ bool PermissionManager::PermissionManagerImpl::createGroup(
 ) {
     auto name = groupName;
     auto desc = description;
-    if (!allowChange<event::GroupCreateBeforeEvent>(name, desc)) return false;
+    if (!allowChange<event::GroupCreateBeforeEvent>(name, desc)) return finish(R::EventCancelled);
     {
         std::lock_guard lock(m_graphWriteMutex);
         string groupId;
-        if (!m_storage->createGroup(name, desc, groupId)) return false;
+        if (!m_storage->createGroup(name, desc, groupId))
+            return finish(groupExists(name) ? R::GroupAlreadyExists : R::DatabaseError);
         m_cache->storeGroup(name, groupId);
         m_cache->invalidateGroupPermissions(name);
         {
@@ -343,7 +380,7 @@ bool PermissionManager::PermissionManagerImpl::createGroup(
         }
     }
     publishChange<event::GroupCreateAfterEvent>(name, desc);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -353,26 +390,22 @@ bool PermissionManager::PermissionManagerImpl::createGroup(
  */
 bool PermissionManager::PermissionManagerImpl::deleteGroup(const std::string& groupName) {
     auto name = groupName;
-    if (!allowChange<event::GroupDeleteBeforeEvent>(name)) return false;
+    if (!allowChange<event::GroupDeleteBeforeEvent>(name)) return finish(R::EventCancelled);
     {
         std::lock_guard lock(m_graphWriteMutex);
         auto groupId = getCachedGroupId(name);
-        if (groupId.empty() || !m_storage->deleteGroup(groupId)) return false;
+        if (groupId.empty()) return finish(R::GroupNotFound);
+        if (auto current = getDefaultGroupDetails(); current && current->id == groupId)
+            return finish(R::DefaultGroupInUse);
+        if (!m_storage->deleteGroup(groupId)) return finish(R::DatabaseError);
         auto affected = m_cache->getChildGroupsRecursive(name);
         m_cache->removeGroupFromInheritance(name);
         m_cache->invalidateGroup(name);
         m_cache->invalidatePlayerGroupsForGroup(name);
-        {
-            std::unique_lock defaultLock(m_defaultGroupMutex);
-            if (!m_defaultGroup.empty() && m_defaultGroup == name) {
-                m_cachedDefaultGroupDetails.reset();
-                m_cache->invalidateAllPlayerPermissions();
-            }
-        }
         invalidateGroupDerivedCaches(affected);
     }
     publishChange<event::GroupDeleteAfterEvent>(name);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -413,8 +446,9 @@ bool PermissionManager::PermissionManagerImpl::updateGroupDescription(
 ) {
     auto name = groupName;
     auto description = newDescription;
-    if (!allowChange<event::GroupDescriptionChangeBeforeEvent>(name, description)) return false;
-    if (!groupExists(name) || !m_storage->updateGroupDescription(name, description)) return false;
+    if (!allowChange<event::GroupDescriptionChangeBeforeEvent>(name, description)) return finish(R::EventCancelled);
+    if (!groupExists(name)) return finish(R::GroupNotFound);
+    if (!m_storage->updateGroupDescription(name, description)) return finish(R::DatabaseError);
     {
         std::unique_lock defaultLock(m_defaultGroupMutex);
         if (!m_defaultGroup.empty() && m_defaultGroup == name && m_cachedDefaultGroupDetails) {
@@ -422,8 +456,9 @@ bool PermissionManager::PermissionManagerImpl::updateGroupDescription(
         }
     }
     m_cache->invalidatePlayerGroupsForGroup(name);
+    invalidateGroupDerivedCaches(name);
     publishChange<event::GroupDescriptionChangeAfterEvent>(name, description);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -436,14 +471,16 @@ std::string PermissionManager::PermissionManagerImpl::getGroupDescription(const 
 }
 
 bool PermissionManager::PermissionManagerImpl::changeGroupPermission(string name, string rule, bool adding) {
-    if (!allowChange<event::GroupPermissionChangeBeforeEvent>(name, rule, adding)) return false;
+    if (!allowChange<event::GroupPermissionChangeBeforeEvent>(name, rule, adding)) return finish(R::EventCancelled);
     auto id = getCachedGroupId(name);
-    if (id.empty()) return false;
-    bool changed = adding ? m_storage->addPermissionToGroup(id, rule) : m_storage->removePermissionFromGroup(id, rule);
-    if (!changed) return false;
+    if (id.empty()) return finish(R::GroupNotFound);
+    rule = internal::permissionKey(rule);
+    if (rule.empty() || rule == "-" || rule.starts_with("--")) return finish(R::InvalidRule);
+    auto status = m_storage->changeRule(id, rule, adding);
+    if (status != R::Success) return finish(status);
     invalidateGroupDerivedCaches(name);
     publishChange<event::GroupPermissionChangeAfterEvent>(name, rule, adding);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -545,24 +582,31 @@ size_t PermissionManager::PermissionManagerImpl::removePermissionsFromGroup(
 }
 
 bool PermissionManager::PermissionManagerImpl::changeInheritance(string name, string parent, bool adding) {
-    if (!allowChange<event::GroupInheritanceChangeBeforeEvent>(name, parent, adding)) return false;
+    if (!allowChange<event::GroupInheritanceChangeBeforeEvent>(name, parent, adding)) return finish(R::EventCancelled);
     {
         std::lock_guard lock(m_graphWriteMutex);
-        if (adding && !m_cache->canAddInheritance(name, parent)) return false;
         auto id = getCachedGroupId(name);
         auto parentId = getCachedGroupId(parent);
-        if (id.empty() || parentId.empty()) return false;
+        if (id.empty() || parentId.empty()) return finish(R::GroupNotFound);
+        auto parents = m_cache->getDirectParentGroups(name);
+        bool exists = std::find(parents.begin(), parents.end(), parent) != parents.end();
+        if (adding && exists) return finish(R::ParentAlreadyExists);
         if (adding) {
-            if (!m_storage->addGroupInheritance(id, parentId)) return false;
+            cyclePath = m_cache->inheritanceCycle(name, parent);
+            if (!cyclePath.empty()) return finish(R::CircularInheritance);
+        }
+        if (!adding && !exists) return finish(R::ParentNotFound);
+        if (adding) {
+            if (!m_storage->addGroupInheritance(id, parentId)) return finish(R::DatabaseError);
             m_cache->addInheritance(name, parent);
         } else {
-            if (!m_storage->removeGroupInheritance(id, parentId)) return false;
+            if (!m_storage->removeGroupInheritance(id, parentId)) return finish(R::DatabaseError);
             m_cache->removeInheritance(name, parent);
         }
         invalidateGroupDerivedCaches(name);
     }
     publishChange<event::GroupInheritanceChangeAfterEvent>(name, parent, adding);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -619,8 +663,9 @@ std::vector<std::string> PermissionManager::PermissionManagerImpl::getDirectPare
  */
 bool PermissionManager::PermissionManagerImpl::setGroupPriority(const std::string& groupName, int priority) {
     auto name = groupName;
-    if (!allowChange<event::GroupPriorityChangeBeforeEvent>(name, priority)) return false;
-    if (!groupExists(name) || !m_storage->updateGroupPriority(name, priority)) return false;
+    if (!allowChange<event::GroupPriorityChangeBeforeEvent>(name, priority)) return finish(R::EventCancelled);
+    if (!groupExists(name)) return finish(R::GroupNotFound);
+    if (!m_storage->updateGroupPriority(name, priority)) return finish(R::DatabaseError);
     {
         std::unique_lock defaultLock(m_defaultGroupMutex);
         if (!m_defaultGroup.empty() && m_defaultGroup == name && m_cachedDefaultGroupDetails) {
@@ -631,7 +676,7 @@ bool PermissionManager::PermissionManagerImpl::setGroupPriority(const std::strin
     m_cache->invalidatePlayerGroupsForGroup(name);
     invalidateGroupDerivedCaches(name);
     publishChange<event::GroupPriorityChangeAfterEvent>(name, priority);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -644,21 +689,36 @@ int PermissionManager::PermissionManagerImpl::getGroupPriority(const std::string
 }
 
 bool PermissionManager::PermissionManagerImpl::setDefaultGroup(const std::string& groupName) {
+    return applyDefault(groupName, std::nullopt);
+}
+
+bool PermissionManager::PermissionManagerImpl::configureDefaultGroup(const string& name, bool always) {
+    return applyDefault(name, always);
+}
+
+bool PermissionManager::PermissionManagerImpl::alwaysApplyDefaultGroup() {
+    std::shared_lock lock(m_defaultGroupMutex);
+    return m_alwaysDefault;
+}
+
+bool PermissionManager::PermissionManagerImpl::applyDefault(const string& groupName, optional<bool> always) {
+    std::lock_guard graphLock(m_graphWriteMutex);
     std::optional<GroupDetails> details;
     if (!groupName.empty()) {
         auto fetched = m_storage->fetchGroupDetails(groupName);
         if (!fetched.isValid) {
-            return false;
+            return finish(R::GroupNotFound);
         }
         details = std::move(fetched);
     }
     {
         std::unique_lock lock(m_defaultGroupMutex);
-        m_defaultGroup              = groupName;
+        if (always) m_alwaysDefault = *always;
+        m_defaultGroup = details ? details->name : "";
         m_cachedDefaultGroupDetails = std::move(details);
         m_cache->invalidateAllPlayerPermissions();
     }
-    return true;
+    return finish(R::Success);
 }
 
 std::string PermissionManager::PermissionManagerImpl::getDefaultGroup() {
@@ -710,29 +770,30 @@ bool PermissionManager::PermissionManagerImpl::addPlayerToGroup(
     long long          durationSeconds
 ) {
     std::optional<long long> expiry;
-    if (durationSeconds > 0) {
-        expiry = chrono::duration_cast<chrono::seconds>(chrono::system_clock::now().time_since_epoch()).count()
-               + durationSeconds;
-    }
+    auto now = chrono::floor<chrono::seconds>(chrono::system_clock::now()).time_since_epoch().count();
+    if (durationSeconds < 0 || durationSeconds > numeric_limits<long long>::max() - now)
+        return finish(R::InvalidDuration);
+    if (durationSeconds > 0) expiry = now + durationSeconds;
     auto player = playerUuid;
     auto name = groupName;
-    if (!allowChange<event::PlayerJoinGroupBeforeEvent>(player, name, expiry)) return false;
+    if (!allowChange<event::PlayerJoinGroupBeforeEvent>(player, name, expiry)) return finish(R::EventCancelled);
     auto id = getCachedGroupId(name);
-    if (id.empty() || !m_storage->addPlayerToGroup(player, id, expiry)) return false;
+    if (id.empty()) return finish(R::GroupNotFound);
+    if (!m_storage->addPlayerToGroup(player, id, expiry)) return finish(R::DatabaseError);
     invalidatePlayerCaches(player);
     publishChange<event::PlayerJoinGroupAfterEvent>(player, name, expiry);
-    return true;
+    return finish(R::Success);
 }
 bool PermissionManager::PermissionManagerImpl::leaveGroup(string player, string name, optional<long long> cutoff) {
-    if (!allowChange<event::PlayerLeaveGroupBeforeEvent>(player, name)) return false;
+    if (!allowChange<event::PlayerLeaveGroupBeforeEvent>(player, name)) return finish(R::EventCancelled);
     auto id = getCachedGroupId(name);
-    if (id.empty()) return false;
+    if (id.empty()) return finish(R::GroupNotFound);
     bool removed = cutoff ? m_storage->removeExpiredMembership(player, id, *cutoff)
                           : m_storage->removePlayerFromGroup(player, id);
-    if (!removed) return false;
+    if (!removed) return finish(R::PlayerNotInGroup);
     invalidatePlayerCaches(player);
     publishChange<event::PlayerLeaveGroupAfterEvent>(player, name);
-    return true;
+    return finish(R::Success);
 }
 
 /**
@@ -769,12 +830,20 @@ PermissionManager::PermissionManagerImpl::getExplicitPlayerGroupsWithPriorities(
  */
 std::vector<GroupDetails>
 PermissionManager::PermissionManagerImpl::getPlayerGroupsWithPriorities(const std::string& playerUuid) {
-    auto groups = getExplicitPlayerGroupsWithPriorities(playerUuid);
-    if (!groups.empty()) {
-        return groups;
-    }
-    if (auto defaultDetails = getDefaultGroupDetails()) {
-        groups.push_back(*defaultDetails);
+    return effectiveGroups(playerUuid, nullptr);
+}
+
+std::vector<GroupDetails> PermissionManager::PermissionManagerImpl::getExplicitPlayerGroups(const string& uuid) {
+    return getExplicitPlayerGroupsWithPriorities(uuid);
+}
+
+std::vector<GroupDetails> PermissionManager::PermissionManagerImpl::effectiveGroups(const string& uuid, string* automatic) {
+    auto groups = getExplicitPlayerGroupsWithPriorities(uuid);
+    std::shared_lock lock(m_defaultGroupMutex);
+    if (m_cachedDefaultGroupDetails && (groups.empty() || m_alwaysDefault)
+        && std::none_of(groups.begin(), groups.end(), [&](const auto& g) { return g.id == m_cachedDefaultGroupDetails->id; })) {
+        if (automatic) *automatic = m_defaultGroup;
+        groups.push_back(*m_cachedDefaultGroupDetails);
     }
     return groups;
 }
@@ -815,7 +884,7 @@ std::vector<std::string> PermissionManager::PermissionManagerImpl::getPlayersInG
 }
 
 /**
- * @brief 获取玩家的所有有效权限（包括组权限和默认权限）。
+ * @brief 获取玩家的有效组规则，默认值仅用于无匹配时回退。
  * @param playerUuid 玩家的 UUID。
  * @return 包含编译后的权限规则的向量。
  */
@@ -834,32 +903,35 @@ PermissionManager::PermissionManagerImpl::getPlayerPermissionRules(const std::st
     // 2. 在读取任何数据前记录版本，防止并发写失效后回填陈旧结果
     const uint64_t permEpoch = m_cache->playerPermissionsEpoch();
 
-    // 2.1 添加默认权限（init 已全量加载；未加载时按需补全）
-    if (!m_cache->arePermissionDefaultsLoaded()) {
-        m_cache->populateAllPermissionDefaults(m_storage->fetchAllPermissionDefaults());
-    }
-    map<string, bool> effectiveState;
-    for (const auto& [name, state] : m_cache->getAllPermissionDefaults()) {
-        if (state) {
-            effectiveState[name] = true;
-        }
-    }
-
-    // 2.2 获取所有相关组（直接所属和继承）及其权限
-    auto                     playerGroups = getPlayerGroupsWithPriorities(playerUuid);
-    std::optional<long long> earliestExpiry;
-    std::set<std::string>    allRelevantGroupNames;
+    string automatic;
+    auto playerGroups = effectiveGroups(playerUuid, &automatic);
+    optional<long long> earliestExpiry;
+    set<string> allRelevantGroupNames;
+    map<string, string> via;
+    queue<string> pending;
     for (const auto& group : playerGroups) {
-        if (group.expirationTime && (!earliestExpiry || *group.expirationTime < *earliestExpiry)) {
+        if (group.expirationTime && (!earliestExpiry || *group.expirationTime < *earliestExpiry))
             earliestExpiry = group.expirationTime;
-        }
-        auto ancestors = m_cache->getAllAncestorGroups(group.name);
-        allRelevantGroupNames.insert(ancestors.begin(), ancestors.end());
+        if (allRelevantGroupNames.insert(group.name).second) pending.push(group.name);
     }
-
-    auto finalPerms = std::make_shared<const internal::PlayerPermissionRules>(
-        compilePermissionsForGroups(allRelevantGroupNames, std::move(effectiveState))
-    );
+    // 同一快照记录每个来源组的一条最短继承路径。
+    while (!pending.empty()) {
+        auto child = pending.front();
+        pending.pop();
+        for (auto& parent : m_cache->getDirectParentGroups(child)) {
+            if (allRelevantGroupNames.insert(parent).second) {
+                via.emplace(parent, child);
+                pending.push(parent);
+            }
+        }
+    }
+    vector<PermissionMatch> origins;
+    auto compiled = compilePermissionsForGroups(allRelevantGroupNames, &origins);
+    auto finalPerms = make_shared<internal::PlayerPermissionRules>(std::move(compiled));
+    finalPerms->groups = std::move(playerGroups);
+    finalPerms->automaticGroup = std::move(automatic);
+    finalPerms->origins = std::move(origins);
+    finalPerms->via = std::move(via);
 
     // 3. 版本匹配时回填缓存
     std::vector<std::string> sourceGroups(allRelevantGroupNames.begin(), allRelevantGroupNames.end());
@@ -877,19 +949,57 @@ bool PermissionManager::PermissionManagerImpl::hasPermission(
     const std::string& playerUuid,
     const std::string& permissionNode
 ) {
-    if (auto state = getPlayerPermissionRules(playerUuid)->match(permissionNode)) {
-        return *state;
-    }
+    auto snapshot = getPlayerPermissionRules(playerUuid);
+    if (auto index = snapshot->match(permissionNode)) return snapshot->rules[*index].state;
+    return m_cache->findPermissionDefault(internal::permissionKey(permissionNode)).value_or(false);
+}
 
-    // 如果没有匹配到特定规则，则回退到权限的默认值（权威索引已在 init 时全量加载）
-    if (!m_cache->arePermissionDefaultsLoaded()) {
-        m_cache->populateAllPermissionDefaults(m_storage->fetchAllPermissionDefaults());
+PermissionExplanation PermissionManager::PermissionManagerImpl::explainPermission(
+    const string& uuid, const string& node
+) {
+    auto snapshot = getPlayerPermissionRules(uuid);
+    PermissionExplanation info;
+    info.groups = snapshot->groups;
+    info.automaticGroup = snapshot->automaticGroup;
+    auto index = snapshot->match(node);
+    if (!index) {
+        auto value = m_cache->findPermissionDefault(internal::permissionKey(node));
+        info.allowed = value.value_or(false);
+        info.source = value ? PermissionSource::DefaultValue : PermissionSource::Unregistered;
+        info.explanation = !value ? "没有匹配规则，节点未注册，默认拒绝。"
+            : *value ? "没有匹配规则，节点默认允许。" : "没有匹配规则，节点默认拒绝。";
+        return info;
     }
-    if (auto defaultValue = m_cache->findPermissionDefault(permissionNode)) {
-        return *defaultValue;
+    const auto& winner = snapshot->rules[*index];
+    info.allowed = winner.state;
+    info.source = PermissionSource::Rule;
+    size_t i = 0;
+    for (const auto& rule : snapshot->rules) {
+        bool hit = &rule == &winner || (rule.pattern.find('*') != string::npos && std::regex_match(node, rule.regex));
+        size_t first = i;
+        while (i < snapshot->origins.size() && snapshot->origins[i].pattern == rule.pattern) {
+            auto& origin = snapshot->origins[i++];
+            if (!hit) continue;
+            auto& item = info.matches.emplace_back(origin);
+            for (string group = item.group;; group = snapshot->via.at(group)) {
+                item.path.push_back(group);
+                if (!snapshot->via.contains(group)) break;
+            }
+            std::reverse(item.path.begin(), item.path.end());
+            auto& best = snapshot->origins[first];
+            if (&best != &origin) {
+                item.reason = best.priority > item.priority ? "同名规则的组优先级较低"
+                    : best.state != item.state ? "同优先级拒绝优先" : "同名同级规则结果一致";
+            } else if (&rule == &winner) {
+                item.reason = rule.pattern.find('*') != string::npos ? "命中通配规则" : "精确命中";
+                info.explanation = item.group + " 的 " + (item.state ? "" : "-") + item.pattern + " 生效。";
+            } else {
+                item.reason = specificity(winner.pattern) != specificity(rule.pattern) ? "匹配范围更宽"
+                    : rule.state != winner.state ? "同等具体时拒绝优先" : "同等具体且结果一致";
+            }
+        }
     }
-
-    return false; // 如果权限未注册，则默认拒绝
+    return info;
 }
 
 size_t PermissionManager::PermissionManagerImpl::changeMemberships(
@@ -974,7 +1084,7 @@ std::optional<long long> PermissionManager::PermissionManagerImpl::getPlayerGrou
  * @brief 设置玩家在某个权限组中的身份过期时间。
  * @param playerUuid 玩家的 UUID。
  * @param groupName 组名称。
- * @param durationSeconds 从现在开始的持续时间（秒）。小于或等于 0 的值表示永不过期。
+ * @param durationSeconds 从现在开始的持续时间（秒）。0 表示永久，负数无效。
  * @return 如果设置成功则返回 true，否则返回 false。
  */
 bool PermissionManager::PermissionManagerImpl::setPlayerGroupExpirationTime(
@@ -982,32 +1092,17 @@ bool PermissionManager::PermissionManagerImpl::setPlayerGroupExpirationTime(
     const std::string& groupName,
     long long          durationSeconds
 ) {
-    string groupId = getCachedGroupId(groupName);
-    if (groupId.empty()) {
-        return false; // 组不存在
-    }
+    return changePlayerGroupExpiry(playerUuid, groupName, ExpiryAction::Set, durationSeconds);
+}
 
-    std::optional<long long> expiryTimestamp;
-    if (durationSeconds > 0) {
-        long long currentTime =
-            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-                .count();
-        expiryTimestamp = currentTime + durationSeconds;
-    }
-
-    // 调用存储层更新
-    if (m_storage->updatePlayerGroupExpirationTime(playerUuid, groupId, expiryTimestamp)) {
-        invalidatePlayerCaches(playerUuid);
-        return true;
-    }
-
-    // 更新失败通常意味着玩家不在组中。此API不负责添加玩家。
-    ::ll::mod::NativeMod::current()->getLogger().warn(
-        "设置玩家 '{}' 在组 '{}' 的过期时间失败，可能玩家不在此组中。",
-        playerUuid,
-        groupName
-    );
-    return false;
+bool PermissionManager::PermissionManagerImpl::changePlayerGroupExpiry(
+    const string& uuid, const string& group, ExpiryAction action, long long seconds
+) {
+    auto id = getCachedGroupId(group);
+    if (id.empty()) return finish(R::GroupNotFound);
+    auto status = m_storage->changeExpiry(uuid, id, action, seconds);
+    if (status == R::Success) invalidatePlayerCaches(uuid);
+    return finish(status);
 }
 
 } // namespace permission

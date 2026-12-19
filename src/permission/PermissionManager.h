@@ -217,7 +217,7 @@ public:
         const std::string& playerUuid,
         const std::string& groupName,
         long long          durationSeconds
-    ); // 新增：带过期时间的方法，durationSeconds 为 0 或负数表示永不过期
+    ); // 新增：带过期时间的方法，durationSeconds 为 0 表示永久，负数无效
     /**
      * @brief 将玩家从权限组中移除。
      * @param playerUuid 玩家的 UUID。
@@ -290,7 +290,7 @@ public:
      * @brief 设置玩家在某个权限组中的身份过期时间。
      * @param playerUuid 玩家的 UUID。
      * @param groupName 组名称。
-     * @param durationSeconds 从现在开始的持续时间（秒）。小于或等于 0 的值表示永不过期。
+     * @param durationSeconds 从现在开始的持续时间（秒）。0 表示永久，负数无效。
      * @return 如果设置成功则返回 true，否则返回 false。
      */
     BA_API bool setPlayerGroupExpirationTime(
@@ -299,6 +299,13 @@ public:
         long long          durationSeconds
     );
 
+    BA_API PermissionExplanation explainPermission(const std::string& playerUuid, const std::string& permissionNode);
+    BA_API PermissionResult lastResult();
+    BA_API std::string lastResultMessage();
+    BA_API bool configureDefaultGroup(const std::string& groupName, bool always);
+    BA_API bool alwaysApplyDefaultGroup();
+    BA_API std::vector<GroupDetails> getExplicitPlayerGroups(const std::string& uuid);
+    BA_API bool changePlayerGroupExpiry(const std::string& uuid, const std::string& group, ExpiryAction action, long long seconds);
     BA_API bool hasPermission(const std::string& playerUuid, const std::string& permissionNode);
     BA_API void runPeriodicCleanup(); // 新增：一个公共方法来触发清理任务
     

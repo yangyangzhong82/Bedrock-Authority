@@ -10,6 +10,12 @@
 #include <exception>
 namespace BA {
 
+namespace {
+bool validDefaultGroupMode(const std::string& mode) {
+    return mode == "fallback" || mode == "always";
+}
+} // namespace
+
 MyMod& MyMod::getInstance() {
     static MyMod instance;
     return instance;
@@ -23,6 +29,10 @@ bool MyMod::load() {
     configPath.make_preferred();
     // initialize default config
     bool noRewrite = ll::config::loadConfig(config_, configPath);
+    if (!validDefaultGroupMode(config_.default_group_mode)) {
+        getSelf().getLogger().error("default_group_mode 仅支持 fallback 或 always。");
+        return false;
+    }
     getSelf().getLogger().info(
         "Config loaded: type={}, version={} (rewrite: {})",
         config_.db_type,
@@ -63,7 +73,7 @@ bool MyMod::load() {
                 getSelf().getLogger().error("PermissionManager 初始化失败，无法继续加载。");
                 return false; // 阻止加载
             }
-            applyDefaultGroupConfig(config_.default_group);
+            if (!applyDefaultGroupConfig(config_)) return false;
             getSelf().getLogger().info("PermissionManager initialized with the database connection.");
 
             // 初始化 HttpServer
@@ -92,6 +102,7 @@ bool MyMod::load() {
 }
 
 bool MyMod::reload() {
+    std::lock_guard lock(defaultConfigMutex_);
     try {
         const auto content = ll::file_utils::readFile(getSelf().getConfigDir() / "config.json");
         if (!content) return false;
@@ -102,12 +113,18 @@ bool MyMod::reload() {
             getSelf().getLogger().error("cleanup_interval_seconds 必须大于零。");
             return false;
         }
-        permission::PermissionManager::getInstance().reloadCache(next.enable_cache_warmup);
-        applyDefaultGroupConfig(next.default_group);
+        if (!validDefaultGroupMode(next.default_group_mode)) {
+            getSelf().getLogger().error("default_group_mode 仅支持 fallback 或 always。");
+            return false;
+        }
+        auto& pm = permission::PermissionManager::getInstance();
+        pm.reloadCache(next.enable_cache_warmup);
+        if (!applyDefaultGroupConfig(next)) return false;
+        config_.default_group_mode = next.default_group_mode;
         m_cleanupScheduler->setInterval(next.cleanup_interval_seconds);
         config_.cleanup_interval_seconds = next.cleanup_interval_seconds;
         config_.enable_cache_warmup = next.enable_cache_warmup;
-        config_.default_group = next.default_group;
+        config_.default_group = pm.getDefaultGroup();
         config_.http_server_token = next.http_server_token;
         if (httpServer_) {
             httpServer_->updateToken(config_.http_server_token);
@@ -153,31 +170,33 @@ bool MyMod::disable() {
     return true;
 }
 
-void MyMod::applyDefaultGroupConfig(const std::string& defaultGroup) {
+bool MyMod::applyDefaultGroupConfig(const config::Config& config) {
     auto& pm = permission::PermissionManager::getInstance();
-    if (!defaultGroup.empty()) {
-        if (!pm.groupExists(defaultGroup) && !pm.createGroup(defaultGroup, "默认权限组")) {
-            getSelf().getLogger().warn("创建默认权限组 '{}' 失败。", defaultGroup);
-        }
-        if (!pm.setDefaultGroup(defaultGroup)) {
-            getSelf().getLogger().warn("设置默认权限组 '{}' 失败。", defaultGroup);
-        }
-    } else {
-        pm.setDefaultGroup("");
-    }
-}
-
-bool MyMod::setDefaultGroupConfig(const std::string& groupName) {
-    if (!permission::PermissionManager::getInstance().setDefaultGroup(groupName)) {
+    auto& name = config.default_group;
+    if (!name.empty() && !pm.groupExists(name) && !pm.createGroup(name, "默认权限组")) {
+        getSelf().getLogger().error("创建默认组 '{}' 失败，{}", name, pm.lastResultMessage());
         return false;
     }
-    config_.default_group = groupName;
-    auto configPath       = getSelf().getConfigDir();
-    configPath           /= "config.json";
-    configPath.make_preferred();
-    if (!ll::config::saveConfig(config_, configPath)) {
-        getSelf().getLogger().warn("保存默认权限组配置到 config.json 失败。");
+    return pm.configureDefaultGroup(name, config.default_group_mode == "always");
+}
+
+bool MyMod::setDefaultGroupConfig(const std::string& groupName, const std::string& mode) {
+    std::lock_guard lock(defaultConfigMutex_);
+    auto& pm = permission::PermissionManager::getInstance();
+    auto next = config_;
+    if (!mode.empty()) next.default_group_mode = mode;
+    if (!validDefaultGroupMode(next.default_group_mode)) return false;
+    auto oldGroup = pm.getDefaultGroup();
+    auto oldMode = pm.alwaysApplyDefaultGroup();
+    if (!pm.configureDefaultGroup(groupName, next.default_group_mode == "always")) return false;
+    next.default_group = pm.getDefaultGroup();
+    if (!ll::config::saveConfig(next, getSelf().getConfigDir() / "config.json")) {
+        pm.configureDefaultGroup(oldGroup, oldMode);
+        getSelf().getLogger().error("保存默认权限组配置失败。");
+        return false;
     }
+    config_.default_group = next.default_group;
+    config_.default_group_mode = next.default_group_mode;
     return true;
 }
 

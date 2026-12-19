@@ -61,6 +61,7 @@ private:
     static void        applyCommonHeaders(httplib::Response& resp);
     static void        sendJsonResponse(httplib::Response& resp, const std::string& jsonBody, int statusCode);
     static void        sendErrorResponse(httplib::Response& resp, const std::string& message, int statusCode);
+    void sendPermissionError(httplib::Response& resp, const std::string& prefix = {}) const;
 };
 
 } // namespace http
