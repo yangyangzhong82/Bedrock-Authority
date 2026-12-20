@@ -330,44 +330,61 @@ std::vector<std::vector<std::string>> MySQLDatabase::queryPrepared(const std::st
 
 
     // 获取行
-    int fetchStatus;
-    while ((fetchStatus = mysql_stmt_fetch(stmt)) == 0) { // 0 表示成功
+    int  fetchStatus = 0;
+    bool fetchError  = false;
+    while ((fetchStatus = mysql_stmt_fetch(stmt)) == 0 || fetchStatus == MYSQL_DATA_TRUNCATED) {
         std::vector<std::string> rowVec;
         rowVec.reserve(num_fields);
         for (int i = 0; i < num_fields; ++i) {
             // 从 bool C 数组读取
             if (is_null_arr[i]) { // 直接检查 bool 值
                 rowVec.emplace_back(""); // 处理 NULL 值
-            } else {
-                // 检查是否发生截断
-                if (error_arr[i]) { // 直接检查 bool 值
-                    logger.warn("MySQL 获取第 {} 列时发生截断。实际长度: {}", i, result_lengths[i]);
-                    // 重新分配缓冲区并重新获取该列
-                    result_buffers[i].resize(result_lengths[i] + 1); // +1 for null terminator
-                    result_bind[i].buffer = result_buffers[i].data();
-                    result_bind[i].buffer_length = static_cast<unsigned long>(result_buffers[i].size());
+            } else if (fetchStatus == MYSQL_DATA_TRUNCATED && error_arr[i]) {
+                logger.warn("MySQL 获取第 {} 列时发生截断。实际长度: {}", i, result_lengths[i]);
+                // 使用独立临时缓冲区重新读取该列，避免重分配已绑定的 result_buffers 造成悬垂指针
+                std::vector<char> colBuffer(result_lengths[i] + 1);
+                unsigned long     colLength = 0;
+                bool              colIsNull = false;
+                bool              colError  = false;
+                MYSQL_BIND        colBind   = {};
+                colBind.buffer_type         = MYSQL_TYPE_STRING;
+                colBind.buffer              = colBuffer.data();
+                colBind.buffer_length       = static_cast<unsigned long>(colBuffer.size());
+                colBind.length              = &colLength;
+                colBind.is_null             = &colIsNull;
+                colBind.error               = &colError;
 
-                    if (mysql_stmt_fetch_column(stmt, &result_bind[i], i, 0) != 0) {
-                        logger.error("MySQL mysql_stmt_fetch_column 失败: {}", mysql_stmt_error(stmt));
-                        rowVec.emplace_back(""); // 发生错误时使用空字符串
-                    } else {
-                        rowVec.emplace_back(result_buffers[i].data(), result_lengths[i]);
-                    }
-                } else {
-                    rowVec.emplace_back(result_buffers[i].data(), result_lengths[i]);
+                if (mysql_stmt_fetch_column(stmt, &colBind, static_cast<unsigned int>(i), 0) != 0) {
+                    recordConnectionError(mysql_stmt_errno(stmt));
+                    logger.error("MySQL mysql_stmt_fetch_column 失败: {}", mysql_stmt_error(stmt));
+                    fetchError = true;
+                    break;
                 }
+                if (colIsNull) {
+                    rowVec.emplace_back("");
+                } else {
+                    const size_t copyLen = std::min<size_t>(colLength, colBuffer.size());
+                    rowVec.emplace_back(colBuffer.data(), copyLen);
+                }
+            } else {
+                const size_t copyLen = std::min<size_t>(result_lengths[i], result_buffers[i].size());
+                rowVec.emplace_back(result_buffers[i].data(), copyLen);
             }
+        }
+        if (fetchError) {
+            break;
         }
         result.push_back(std::move(rowVec));
     }
 
     // 循环后检查获取错误
-    if (mysql_stmt_errno(stmt) != 0 && mysql_stmt_errno(stmt) != MYSQL_NO_DATA) {
+    if (!fetchError && fetchStatus != MYSQL_NO_DATA) {
+        recordConnectionError(mysql_stmt_errno(stmt));
         logger.error("MySQL mysql_stmt_fetch 失败: {}", mysql_stmt_error(stmt));
         // 结果可能部分填充
     }
 
-    lastQuerySucceeded_ = fetchStatus == MYSQL_NO_DATA;
+    lastQuerySucceeded_ = !fetchError && fetchStatus == MYSQL_NO_DATA;
     mysql_free_result(meta_result);
     mysql_stmt_close(stmt);
     logger.debug("MySQL queryPrepared 返回 {} 行", result.size());

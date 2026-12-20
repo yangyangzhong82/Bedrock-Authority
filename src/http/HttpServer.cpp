@@ -1,6 +1,9 @@
 #include "http/HttpServer.h"
 
 #include "command/Command.h"
+#include "ll/api/event/EventBus.h"
+#include "ll/api/event/player/PlayerDisconnectEvent.h"
+#include "ll/api/event/player/PlayerJoinEvent.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/service/PlayerInfo.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
@@ -113,9 +116,7 @@ HttpServer::HttpServer(ll::mod::NativeMod& self, const config::Config& config, p
   mAuthToken(config.http_server_token) {}
 
 HttpServer::~HttpServer() {
-    if (mHttpServerThread.joinable()) {
-        stop();
-    }
+    stop();
 }
 
 void HttpServer::updateToken(std::string token) {
@@ -248,6 +249,94 @@ void HttpServer::resolveStaticDirectory() {
     );
 }
 
+void HttpServer::registerOnlinePlayerListeners() {
+    auto& bus = ll::event::EventBus::getInstance();
+    if (!mPlayerJoinListener) {
+        mPlayerJoinListener = bus.emplaceListener<ll::event::player::PlayerJoinEvent>(
+            [this](ll::event::player::PlayerJoinEvent& event) {
+                if (event.isCancelled()) return;
+                onPlayerJoin(event.self());
+            },
+            ll::event::EventPriority::Lowest
+        );
+    }
+    if (!mPlayerDisconnectListener) {
+        mPlayerDisconnectListener = bus.emplaceListener<ll::event::player::PlayerDisconnectEvent>(
+            [this](ll::event::player::PlayerDisconnectEvent& event) { onPlayerDisconnect(event.self()); },
+            ll::event::EventPriority::Lowest
+        );
+    }
+
+    // 在服务端主线程初始化当前在线玩家快照（支持热加载或运行中启动）
+    try {
+        if (auto level = ll::service::getLevel()) {
+            std::unordered_map<std::string, PlayerRecord> initial;
+            level->forEachPlayer([&](Player& player) {
+                std::string uuid = player.getUuid().asString();
+                if (uuid.empty()) return true;
+                PlayerRecord rec;
+                rec.uuid      = uuid;
+                rec.name      = player.getRealName();
+                rec.xuid      = player.getXuid();
+                rec.online    = true;
+                initial[uuid] = std::move(rec);
+                return true;
+            });
+            std::unique_lock lock(mOnlinePlayersMutex);
+            mOnlinePlayers = std::move(initial);
+        }
+    } catch (const std::exception& e) {
+        mSelf.getLogger().debug("初始化在线玩家快照失败: {}", e.what());
+    }
+}
+
+void HttpServer::unregisterOnlinePlayerListeners() {
+    auto& bus = ll::event::EventBus::getInstance();
+    if (mPlayerJoinListener) {
+        bus.removeListener<ll::event::player::PlayerJoinEvent>(mPlayerJoinListener);
+        mPlayerJoinListener.reset();
+    }
+    if (mPlayerDisconnectListener) {
+        bus.removeListener<ll::event::player::PlayerDisconnectEvent>(mPlayerDisconnectListener);
+        mPlayerDisconnectListener.reset();
+    }
+    std::unique_lock lock(mOnlinePlayersMutex);
+    mOnlinePlayers.clear();
+}
+
+void HttpServer::onPlayerJoin(Player& player) {
+    std::string uuid = player.getUuid().asString();
+    if (uuid.empty()) return;
+    PlayerRecord rec;
+    rec.uuid   = uuid;
+    rec.name   = player.getRealName();
+    rec.xuid   = player.getXuid();
+    rec.online = true;
+    std::unique_lock lock(mOnlinePlayersMutex);
+    mOnlinePlayers[std::move(uuid)] = std::move(rec);
+}
+
+void HttpServer::onPlayerDisconnect(Player& player) {
+    std::string uuid = player.getUuid().asString();
+    if (uuid.empty()) return;
+    std::unique_lock lock(mOnlinePlayersMutex);
+    mOnlinePlayers.erase(uuid);
+}
+
+std::unordered_map<std::string, HttpServer::PlayerRecord> HttpServer::snapshotOnlinePlayers() const {
+    std::shared_lock lock(mOnlinePlayersMutex);
+    return mOnlinePlayers;
+}
+
+std::optional<HttpServer::PlayerRecord> HttpServer::findOnlinePlayer(const std::string& uuid) const {
+    std::shared_lock lock(mOnlinePlayersMutex);
+    auto             it = mOnlinePlayers.find(uuid);
+    if (it != mOnlinePlayers.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
 std::vector<HttpServer::PlayerRecord> HttpServer::collectKnownPlayers() const {
     std::unordered_map<std::string, PlayerRecord> byUuid;
 
@@ -286,22 +375,9 @@ std::vector<HttpServer::PlayerRecord> HttpServer::collectKnownPlayers() const {
         }
     }
 
-    // 补充当前在线状态
-    try {
-        if (auto level = ll::service::getLevel()) {
-            level->forEachPlayer([&](Player& player) {
-                std::string uuid = player.getUuid().asString();
-                if (uuid.empty()) return true;
-                auto& rec  = byUuid[uuid];
-                rec.uuid   = uuid;
-                rec.name   = player.getRealName();
-                rec.xuid   = player.getXuid();
-                rec.online = true;
-                return true;
-            });
-        }
-    } catch (const std::exception& e) {
-        mSelf.getLogger().debug("读取在线玩家列表失败: {}", e.what());
+    // 补充当前在线状态（从主线程事件维护的线程安全快照读取）
+    for (auto& [uuid, onlineRec] : snapshotOnlinePlayers()) {
+        byUuid[uuid] = std::move(onlineRec);
     }
 
     std::vector<PlayerRecord> result;
@@ -331,19 +407,8 @@ std::optional<HttpServer::PlayerRecord> HttpServer::resolvePlayerInput(const std
             rec.name = entry->name;
             rec.xuid = entry->xuid;
         }
-        try {
-            if (auto level = ll::service::getLevel()) {
-                level->forEachPlayer([&](Player& player) {
-                    if (player.getUuid() == parsed) {
-                        rec.name   = player.getRealName();
-                        rec.xuid   = player.getXuid();
-                        rec.online = true;
-                        return false;
-                    }
-                    return true;
-                });
-            }
-        } catch (const std::exception&) {
+        if (auto onlineRec = findOnlinePlayer(rec.uuid)) {
+            rec = std::move(*onlineRec);
         }
         return rec;
     }
@@ -353,6 +418,9 @@ std::optional<HttpServer::PlayerRecord> HttpServer::resolvePlayerInput(const std
         rec.uuid = entry->uuid.asString();
         rec.name = entry->name;
         rec.xuid = entry->xuid;
+        if (auto onlineRec = findOnlinePlayer(rec.uuid)) {
+            rec = std::move(*onlineRec);
+        }
         return rec;
     }
 
@@ -375,6 +443,7 @@ void HttpServer::start() {
     }
 
     resolveStaticDirectory();
+    registerOnlinePlayerListeners();
     mServer = std::make_unique<httplib::Server>();
     setupRoutes();
 
@@ -416,6 +485,7 @@ void HttpServer::stop() {
     if (mHttpServerThread.joinable()) {
         mHttpServerThread.join();
     }
+    unregisterOnlinePlayerListeners();
     mServer.reset();
     mSelf.getLogger().info("网页管理 HTTP 服务器已停止。");
 }
